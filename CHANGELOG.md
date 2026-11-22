@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5
+
+- Requires Gossamer 0.84.0.
+- CI installs Gossamer from its home at `gossamer-lang/gossamer`.
+
 ## 0.1.4
 
 - Require Gossamer v0.80.0, which renamed `json::valid` to `json::is_valid`;

@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  GOSSAMER_REPO: danpozmanter/gossamer
+  GOSSAMER_REPO: gossamer-lang/gossamer
   # A release tag (`v0.52.0`) pins the toolchain; `latest` tracks the
   # newest Gossamer release.
   GOSSAMER_VERSION: latest
