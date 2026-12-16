@@ -20,9 +20,7 @@
 // building the statement from a column list so a caller's mapping function
 // stays the parameter list alone.
 
-use std::encoding::json
-
-use crate::{conn, oid, value}
+use {std::encoding::json, crate::{conn, oid, value}}
 
 // A row as a JSON object, keyed by column name.
 //
@@ -192,10 +190,10 @@ mod rowmap_tests {
 
     fn column(name: String, type_oid: i64) -> conn::Column {
         conn::Column {
-            name: name
+            name
             table_oid: 0
             column_id: 0
-            type_oid: type_oid
+            type_oid
             type_modifier: -1
             type_size: -1
             wire_format: value::FORMAT_TEXT

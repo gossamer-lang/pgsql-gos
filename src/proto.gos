@@ -129,9 +129,44 @@ pub fn command_complete(body: Vec<u8>) -> (String, i64) {
     (tag, count)
 }
 
+// The row count of the CommandComplete body in bytes `start..end` of `b`:
+// its last word when that is a number, as `command_complete` reads it, and 0
+// otherwise. Read where it lies, with no copy of the tag.
+pub fn command_count_at(b: Vec<u8>, start: i64, end: i64) -> i64 {
+    let mut last = end
+    if last > start && buf::u8_at(b, last - 1) == 0 {
+        last -= 1
+    }
+    let mut first = last
+    while first > start && buf::u8_at(b, first - 1) != 32 {
+        first -= 1
+    }
+    buf::decimal_at(b, first, last).unwrap_or(0)
+}
+
+// A message tag as it reads in an error: its letter when the tag is printable
+// ASCII, which every tag the protocol defines is, and its code otherwise.
+pub fn tag_text(tag: i64) -> String {
+    if tag >= 32 && tag <= 126 { return f"{tag as u8 as char}" }
+    f"0x{tag:02x}"
+}
+
 #[cfg(test)]
 mod proto_tests {
     use std::testing
+
+    #[test]
+    fn command_count_at_reads_the_last_word_of_the_tag() {
+        let mut b: Vec<u8> = #[9, 9]
+        buf::put_cstr(&mut b, "INSERT 0 5")
+        let _ = testing::check_eq(super::command_count_at(b, 2, b.len()), 5, "insert count")
+        let mut select: Vec<u8> = #[]
+        buf::put_cstr(&mut select, "SELECT 1")
+        let _ = testing::check_eq(super::command_count_at(select, 0, select.len()), 1, "select count")
+        let mut begin: Vec<u8> = #[]
+        buf::put_cstr(&mut begin, "BEGIN")
+        let _ = testing::check_eq(super::command_count_at(begin, 0, begin.len()), 0, "no count")
+    }
 
     #[test]
     fn frame_writes_the_tag_and_a_self_inclusive_length() {
@@ -182,5 +217,12 @@ mod proto_tests {
         let begin_tag, begin_count = super::command_complete(begin)
         let _ = testing::check_eq(begin_tag, "BEGIN", "countless tag")
         let _ = testing::check_eq(begin_count, 0, "countless tag reports zero")
+    }
+
+    #[test]
+    fn a_tag_reads_as_its_letter_or_its_code() {
+        assert_eq(super::tag_text(71), "G")
+        assert_eq(super::tag_text(0), "0x00")
+        assert_eq(super::tag_text(200), "0xc8")
     }
 }

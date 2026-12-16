@@ -2,9 +2,7 @@
 // back with typed accessors, stream a bulk load, map a row onto a struct,
 // and finish inside a transaction.
 
-use std::encoding::json
-use std::{env, errors}
-use pgsql_gos as pgsql
+use {std::encoding::json, std::{env, errors}, pgsql_gos as pgsql}
 
 // A row reaches a struct through the JSON the driver renders it as: the
 // decode has to live here, in the program that names the type, because

@@ -27,6 +27,37 @@ pub fn put_i32(buf: &mut Vec<u8>, v: i64) {
     buf.push((v & 255) as u8)
 }
 
+// Overwrites the big-endian 16-bit integer at `at`, a place `put_i16`
+// reserved.
+pub fn set_i16_at(buf: &mut Vec<u8>, at: i64, v: i64) {
+    buf[at] = ((v >> 8) & 255) as u8
+    buf[at + 1] = (v & 255) as u8
+}
+
+// Overwrites the big-endian 32-bit integer at `at`, a place `put_i32`
+// reserved.
+pub fn set_i32_at(buf: &mut Vec<u8>, at: i64, v: i64) {
+    buf[at] = ((v >> 24) & 255) as u8
+    buf[at + 1] = ((v >> 16) & 255) as u8
+    buf[at + 2] = ((v >> 8) & 255) as u8
+    buf[at + 3] = (v & 255) as u8
+}
+
+// Starts a tagged frontend message in `buf`: its tag and a length to fill
+// in. Answers where the length lies, for `end_frame`.
+pub fn begin_frame(buf: &mut Vec<u8>, tag: i64) -> i64 {
+    put_u8(buf, tag)
+    let at = buf.len()
+    put_i32(buf, 0)
+    at
+}
+
+// Ends the message `begin_frame` started at `at`: its length covers itself
+// and everything written since.
+pub fn end_frame(buf: &mut Vec<u8>, at: i64) {
+    set_i32_at(buf, at, buf.len() - at)
+}
+
 // Appends a big-endian 64-bit integer.
 pub fn put_i64(buf: &mut Vec<u8>, v: i64) {
     buf.push(((v >> 56) & 255) as u8)
@@ -87,18 +118,40 @@ pub fn i64_at(b: Vec<u8>, off: i64) -> i64 {
     (i32_at(b, off) << 32) | u32_at(b, off + 4)
 }
 
+// The decimal integer bytes `start..end` of `b` spell, with an optional
+// leading `-`, or `None` when they spell anything else or overflow.
+pub fn decimal_at(b: Vec<u8>, start: i64, end: i64) -> Option<i64> {
+    if start < 0 || end > b.len() || start >= end {
+        return None
+    }
+    let negative = b[start] == 45
+    let mut at = if negative { start + 1 } else { start }
+    if at >= end {
+        return None
+    }
+    let mut v = 0
+    while at < end {
+        let digit = b[at] as i64 - 48
+        if digit < 0 || digit > 9 {
+            return None
+        }
+        // Accumulated as a negative number, so `i64::MIN` parses too.
+        v = v.checked_mul(10)?.checked_sub(digit)?
+        at += 1
+    }
+    if negative { Some(v) } else { v.checked_neg() }
+}
+
 // Bytes `[start, end)`, clamped to the slice.
 //
-// The clamp puts the bounds inside `0 <= lo <= hi <= len`, which is exactly
-// the range `Vec::slice` accepts, so it copies the run in one step rather
-// than walking to `lo` first. Framing a message out of the inbox is on the
-// per-message path, so that walk would cost the buffer's length per message.
+// The clamp puts the bounds inside `0 <= lo <= hi <= len`, so the range read
+// copies the run in one step rather than walking to `lo` first. Framing a
+// message out of the inbox is on the per-message path, so that walk would cost
+// the buffer's length per message.
 pub fn slice(b: Vec<u8>, start: i64, end: i64) -> Vec<u8> {
-    let lo = min(max(start, 0), b.len())
-    let hi = min(max(end, lo), b.len())
-    // The bounds are clamped to the length and ordered, which is the whole
-    // of `Vec::slice`'s contract.
-    b.slice(lo, hi).unwrap()
+    let lo = start.max(0).min(b.len())
+    let hi = end.max(lo).min(b.len())
+    b[lo..hi]
 }
 
 // The NUL-terminated string starting at `off`, and the offset just past
@@ -135,34 +188,44 @@ pub fn to_hex(data: Vec<u8>) -> String {
 
 // Bytes of a lowercase or uppercase hex string.
 pub fn from_hex(text: String) -> Result<Vec<u8>, errors::Error> {
-    let n = text.byte_len()
-    if n % 2 != 0 {
+    let raw = text.bytes()
+    if raw.len() % 2 != 0 {
         return Err(errors::new("hex string has an odd number of digits"))
     }
     let mut out: Vec<u8> = #[]
-    for i in (0..n).step_by(2) {
-        let hi = hex_digit(text.byte_at(i))
-        let lo = hex_digit(text.byte_at(i + 1))
-        if hi < 0 || lo < 0 {
+    for i in (0..raw.len()).step_by(2) {
+        let Some(hi), Some(lo) = hex_digit(raw[i]), hex_digit(raw[i + 1]) else {
             return Err(errors::newf("invalid hex digit at offset {}", i))
         }
-        out.push(((hi << 4) | lo) as u8)
+        out.push((hi << 4) | lo)
     }
     Ok(out)
 }
 
-fn hex_digit(c: i64) -> i64 {
+// The value of one hex digit, either case.
+pub(package) fn hex_digit(c: u8) -> Option<u8> {
     match c {
-        48..=57 => c - 48
-        97..=102 => c - 87
-        65..=70 => c - 55
-        _ => -1
+        48..=57 => Some(c - 48)
+        97..=102 => Some(c - 87)
+        65..=70 => Some(c - 55)
+        _ => None
     }
 }
 
 #[cfg(test)]
 mod buf_tests {
     use std::testing
+
+    #[test]
+    fn decimal_at_reads_a_signed_integer_in_place() {
+        let b = "x-42 9223372036854775807 -9223372036854775808 9223372036854775808 4a".as_bytes()
+        let _ = testing::check_eq(super::decimal_at(b, 1, 4), Some(-42), "negative")
+        let _ = testing::check_eq(super::decimal_at(b, 5, 24), Some(9_223_372_036_854_775_807), "max")
+        let _ = testing::check_eq(super::decimal_at(b, 25, 45), Some(-9_223_372_036_854_775_807 - 1), "min")
+        let _ = testing::check_eq(super::decimal_at(b, 46, 65), None, "overflow")
+        let _ = testing::check_eq(super::decimal_at(b, 66, 68), None, "not a number")
+        let _ = testing::check_eq(super::decimal_at(b, 1, 2), None, "a sign alone")
+    }
 
     #[test]
     fn put_i32_round_trips_through_i32_at() {

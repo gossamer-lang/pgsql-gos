@@ -1,0 +1,105 @@
+use {std::{errors, sync}, crate::{client, conn, value}}
+
+// One connection whose statements many goroutines share, pipelined.
+//
+// Each caller queues its statement and then either waits for its answer or,
+// when the connection is free, takes it and runs every statement queued so
+// far in one write and one read of the replies, answering each caller on its
+// own channel. No goroutine runs in the background: whoever finds the
+// connection free does the work, one batch at a time, so a caller under load
+// serves at most one batch before its own answer is back. Batches grow with
+// the load, which is what lets one connection carry many goroutines'
+// statements per round trip.
+
+// A statement a goroutine hands the shared connection, and where its answer
+// goes.
+struct Request {
+    sql: String
+    params: Vec<value::Value>
+    reply: sync::Sender<Result<conn::Answer, errors::Error>>
+}
+
+/// One PostgreSQL session that many goroutines' statements share. Each
+/// statement runs on its own, in its own implicit transaction; a
+/// transaction needs a session of its own.
+pub struct Shared {
+    // The client, while no goroutine is running a batch on it.
+    idle_tx: sync::Sender<client::Client>
+    idle_rx: sync::Receiver<client::Client>
+    queue_tx: sync::Sender<Request>
+    queue_rx: sync::Receiver<Request>
+}
+
+/// A session to the server `url` names, shared by whoever runs statements on
+/// it.
+pub fn share(url: String) -> Result<Shared, errors::Error> {
+    let c = client::connect(url)?
+    let idle_tx, idle_rx = sync::channel_unbounded()
+    idle_tx.send(c)
+    let queue_tx, queue_rx = sync::channel_unbounded()
+    Ok(Shared { idle_tx, idle_rx, queue_tx, queue_rx })
+}
+
+/// Where one caller's answers arrive; a caller keeps one and reuses it for
+/// each statement it runs.
+pub struct Mailbox {
+    tx: sync::Sender<Result<conn::Answer, errors::Error>>
+    rx: sync::Receiver<Result<conn::Answer, errors::Error>>
+}
+
+/// A mailbox of its own for one caller.
+pub fn mailbox() -> Mailbox {
+    let tx, rx = sync::channel_unbounded()
+    Mailbox { tx, rx }
+}
+
+impl Shared {
+    /// Ends the session, once the batch it may be running is done. Nothing
+    /// may run a statement on it after.
+    pub fn close(&self) {
+        if let Some(c) = self.idle_rx.recv() {
+            let mut held = c
+            held.close()
+        }
+    }
+
+    /// Runs `sql` with `params` on the shared session, answering its result.
+    /// `mailbox` is the caller's own, and nothing else may wait on it.
+    pub fn run(&self, sql: String, params: Vec<value::Value>, mailbox: Mailbox) -> Result<conn::Answer, errors::Error> {
+        self.queue_tx.send(Request { sql, params, reply: mailbox.tx })
+        loop {
+            select {
+                Some(answer) = mailbox.rx.recv() => return answer
+                Some(c) = self.idle_rx.recv() => self.lead(c)
+            }
+        }
+    }
+
+    // Runs every statement queued now as one batch on `c`, answers each
+    // caller, and gives the client back. A failed connection answers every
+    // statement of the batch with its error.
+    fn lead(&self, c: client::Client) {
+        let mut held = c
+        let mut batch: Vec<Request> = #[]
+        while let Some(r) = self.queue_rx.try_recv() {
+            batch.push(r)
+        }
+        if !batch.is_empty() {
+            let sqls = batch.map(|r| r.sql)
+            let params = batch.map(|r| r.params)
+            match held.run_batch(sqls, params) {
+                Ok(answers) => {
+                    for i in 0..batch.len() {
+                        batch[i].reply.send(answers[i])
+                    }
+                }
+                Err(e) => {
+                    for r in batch {
+                        r.reply.send(Err(e))
+                    }
+                }
+            }
+        }
+        self.idle_tx.send(held)
+    }
+}

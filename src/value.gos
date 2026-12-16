@@ -13,9 +13,7 @@
 // lacks a binary decoder. Binary is available per statement for the types
 // that carry one.
 
-use std::{errors, math}
-
-use crate::{buf, oid, temporal}
+use {std::{errors, math, strings}, crate::{buf, oid, temporal}}
 
 // Wire format codes, as the Bind message spells them. Text is the default
 // because every type has a text representation; binary is per statement.
@@ -66,7 +64,7 @@ impl Value {
         match self {
             Value::Int(v) => Some(v)
             Value::Bool(b) => Some(if b { 1 } else { 0 })
-            Value::Float(f) => Some(f as i64)
+            Value::Float(f) => f.try_into().ok()
             Value::Numeric(text) | Value::Text(text) | Value::Json(text) => text.to_i64()
             // A timestamp's integer reading is its microsecond count from
             // the Unix epoch, which is the number arithmetic on it uses.
@@ -300,6 +298,34 @@ fn is_reserved_byte(byte: i64) -> bool {
 // A type with no more specific reading answers `Text` carrying exactly what
 // the server sent, so nothing is ever lost: the caller can parse the
 // server's spelling itself.
+// Decodes the text-format value in bytes `start..end` of `b`, reading an
+// integer or a boolean where it lies; any other type decodes from a copy of
+// its bytes.
+pub fn decode_text_at(type_oid: i64, b: Vec<u8>, start: i64, end: i64) -> Value {
+    if oid::is_integer(type_oid) && let Some(v) = buf::decimal_at(b, start, end) {
+        return Value::Int(v)
+    }
+    if type_oid == oid::BOOL && end - start == 1 {
+        return Value::Bool(buf::u8_at(b, start) == 116)
+    }
+    decode_text(type_oid, buf::slice(b, start, end))
+}
+
+// Decodes the binary-format value in bytes `start..end` of `b`, reading a
+// fixed-width integer or a boolean where it lies; any other type decodes
+// from a copy of its bytes.
+pub fn decode_binary_at(type_oid: i64, b: Vec<u8>, start: i64, end: i64) -> Value {
+    let width = end - start
+    match type_oid {
+        oid::BOOL if width == 1 => Value::Bool(buf::u8_at(b, start) != 0)
+        oid::INT2 if width == 2 => Value::Int(buf::i16_at(b, start))
+        oid::INT4 if width == 4 => Value::Int(buf::i32_at(b, start))
+        oid::OID | oid::XID | oid::CID | oid::REGPROC if width == 4 => Value::Int(buf::u32_at(b, start))
+        oid::INT8 if width == 8 => Value::Int(buf::i64_at(b, start))
+        _ => decode_binary(type_oid, buf::slice(b, start, end))
+    }
+}
+
 pub fn decode_text(type_oid: i64, raw: Vec<u8>) -> Value {
     let text = buf::utf8_lossy(raw)
     // An array or a composite keeps the literal the server wrote. It is the
@@ -379,28 +405,28 @@ pub fn decode_bytea_text(text: String) -> Result<Vec<u8>, errors::Error> {
     if text.starts_with("\\x") {
         return buf::from_hex(text.substring(2, text.byte_len()))
     }
-    let n = text.byte_len()
+    let raw = text.bytes()
+    let n = raw.len()
     let mut out: Vec<u8> = #[]
     let mut i = 0
     while i < n {
-        let c = text.byte_at(i)
+        let c = raw[i]
         if c != 92 {
-            out.push(c as u8)
+            out.push(c)
             i += 1
             continue
         }
-        // A backslash escapes either itself or a three-digit octal byte.
-        if i + 1 < n && text.byte_at(i + 1) == 92 {
+        // A backslash escapes either itself or a three-digit octal byte,
+        // `\000` through `\377`.
+        if i + 1 < n && raw[i + 1] == 92 {
             out.push(92)
             i += 2
             continue
         }
         if i + 3 < n {
-            let a = text.byte_at(i + 1) - 48
-            let b = text.byte_at(i + 2) - 48
-            let c3 = text.byte_at(i + 3) - 48
-            if a >= 0 && a <= 7 && b >= 0 && b <= 7 && c3 >= 0 && c3 <= 7 {
-                out.push(((a << 6) | (b << 3) | c3) as u8)
+            if let Some(a) = octal_digit(raw[i + 1]) && let Some(b) = octal_digit(raw[i + 2]) &&
+                let Some(c3) = octal_digit(raw[i + 3]) && a <= 3 {
+                out.push((a << 6) | (b << 3) | c3)
                 i += 4
                 continue
             }
@@ -408,6 +434,10 @@ pub fn decode_bytea_text(text: String) -> Result<Vec<u8>, errors::Error> {
         return Err(errors::newf("bytea escape format: bad escape at offset {}", i))
     }
     Ok(out)
+}
+
+fn octal_digit(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 55 { Some(c - 48) } else { None }
 }
 
 // Parses an array literal into elements, decoding each under `elem_oid`.
@@ -439,7 +469,7 @@ fn strip_dimension_prefix(text: String) -> String {
     if !t.starts_with("[") {
         return t
     }
-    match t.find("=") {
+    match strings::byte_find(t, "=") {
         Some(eq) => t.substring(eq + 1, t.byte_len())
         None => t
     }
@@ -730,25 +760,26 @@ fn is_space_byte(c: i64) -> bool {
 // Reads a double-quoted element starting at `start`, returning its
 // unescaped contents and the offset just past the closing quote.
 fn read_quoted(text: String, start: i64) -> Result<(String, i64), errors::Error> {
-    let n = text.byte_len()
     // Byte offsets, so a multi-byte character inside the element is copied
     // through unchanged rather than re-decoded per byte.
+    let raw = text.bytes()
+    let n = raw.len()
     let mut out_bytes: Vec<u8> = #[]
     let mut i = start + 1
     while i < n {
-        let c = text.byte_at(i)
+        let c = raw[i]
         if c == 92 {
             if i + 1 >= n {
                 return Err(errors::new("literal ends in a backslash"))
             }
-            out_bytes.push(text.byte_at(i + 1) as u8)
+            out_bytes.push(raw[i + 1])
             i += 2
             continue
         }
         if c == 34 {
             return Ok((buf::utf8_lossy(out_bytes), i + 1))
         }
-        out_bytes.push(c as u8)
+        out_bytes.push(c)
         i += 1
     }
     Err(errors::new("unterminated quoted element"))
@@ -820,7 +851,9 @@ pub fn decode_binary(type_oid: i64, raw: Vec<u8>) -> Value {
     match type_oid {
         oid::BOOL => Value::Bool(buf::u8_at(raw, 0) != 0)
         oid::INT2 => Value::Int(buf::i16_at(raw, 0))
-        oid::INT4 | oid::OID | oid::XID | oid::CID | oid::REGPROC => Value::Int(buf::i32_at(raw, 0))
+        oid::INT4 => Value::Int(buf::i32_at(raw, 0))
+        // These identifiers are unsigned 32-bit numbers.
+        oid::OID | oid::XID | oid::CID | oid::REGPROC => Value::Int(buf::u32_at(raw, 0))
         oid::INT8 => Value::Int(buf::i64_at(raw, 0))
         oid::FLOAT4 => Value::Float(f32_from_bits(buf::u32_at(raw, 0)))
         oid::FLOAT8 => Value::Float(f64_from_bits(buf::i64_at(raw, 0)))
@@ -925,13 +958,38 @@ fn encode_binary_bool(b: bool, type_oid: i64) -> Option<Vec<u8>> {
 
 fn encode_binary_int(n: i64, type_oid: i64) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = #[]
+    if put_binary_int(&mut out, n, type_oid) { Some(out) } else { None }
+}
+
+// Appends `n` in the binary form of the integer type `type_oid`, answering
+// false, with nothing written, when the type is not an integer one or `n`
+// does not fit it: the text form then carries it, and the server reports a
+// value out of range.
+fn put_binary_int(out: &mut Vec<u8>, n: i64, type_oid: i64) -> bool {
     match type_oid {
-        oid::INT2 => buf::put_i16(&mut out, n)
-        oid::INT4 | oid::OID => buf::put_i32(&mut out, n)
-        oid::INT8 => buf::put_i64(&mut out, n)
-        _ => return None
+        oid::INT2 if n >= -32_768 && n <= 32_767 => buf::put_i16(out, n)
+        oid::INT4 if n >= -2_147_483_648 && n <= 2_147_483_647 => buf::put_i32(out, n)
+        oid::OID if n >= 0 && n <= 4_294_967_295 => buf::put_i32(out, n)
+        oid::INT8 => buf::put_i64(out, n)
+        _ => return false
     }
-    Some(out)
+    true
+}
+
+// Appends `v` in the binary form of `type_oid` to `out`, answering whether it
+// has one. An integer is written where it goes; any other value is encoded on
+// its own first.
+pub fn put_binary(out: &mut Vec<u8>, v: Value, type_oid: i64) -> bool {
+    if let Value::Int(n) = v {
+        return put_binary_int(out, n, type_oid)
+    }
+    match encode_binary(v, type_oid) {
+        Some(bytes) => {
+            out.extend(bytes)
+            true
+        }
+        None => false
+    }
 }
 
 fn encode_binary_text(text: String, type_oid: i64) -> Option<Vec<u8>> {
@@ -1134,10 +1192,10 @@ fn decode_binary_numeric(raw: Vec<u8>) -> Result<String, errors::Error> {
     // encoding stores significant digits and says where they sit, so the
     // zeros leading up to them are written back here.
     let mut frac = ""
-    for _leading in 0..max(-weight - 1, 0) {
+    for _leading in 0..(-weight - 1).max(0) {
         frac += "0000"
     }
-    for fg in max(weight + 1, 0)..groups.len() {
+    for fg in (weight + 1).max(0)..groups.len() {
         frac += format("{:04}", groups[fg])
     }
     while frac.byte_len() < dscale {
@@ -1259,6 +1317,23 @@ fn pow2(e: i64) -> f64 {
 #[cfg(test)]
 mod value_tests {
     use std::testing
+
+    #[test]
+    fn an_integer_out_of_its_parameter_type_s_range_has_no_binary_form() {
+        let _ = testing::check_eq(super::encode_binary(super::Value::Int(70_000), oid::INT2), None, "int2 overflow")
+        let _ = testing::check_eq(super::encode_binary(super::Value::Int(3_000_000_000), oid::INT4), None, "int4 overflow")
+        let _ = testing::check_eq(super::encode_binary(super::Value::Int(-1), oid::OID), None, "negative oid")
+        let _ = testing::check_eq(super::encode_binary(super::Value::Int(-2), oid::INT2), Some(#[255, 254]), "int2 in range")
+    }
+
+    #[test]
+    fn an_oid_decodes_as_an_unsigned_number() {
+        let top: Vec<u8> = #[255, 255, 255, 255]
+        let _ = testing::check_eq(super::decode_binary(oid::OID, top), super::Value::Int(4_294_967_295), "oid")
+        let _ = testing::check_eq(super::decode_binary(oid::INT4, top), super::Value::Int(-1), "int4")
+        let _ = testing::check_eq(super::decode_binary_at(oid::OID, top, 0, 4), super::Value::Int(4_294_967_295), "oid in place")
+        let _ = testing::check_eq(super::decode_text_at(oid::INT8, "-17".as_bytes(), 0, 3), super::Value::Int(-17), "int8 text in place")
+    }
 
     #[test]
     fn render_writes_postgres_text_forms() {
@@ -1730,5 +1805,22 @@ mod value_tests {
             super::encode_binary(super::Value::Int(1), oid::NUMERIC).is_none()
             "numeric has no binary encoding here"
         )
+    }
+
+    #[test]
+    fn a_float_with_no_integer_reading_answers_none() {
+        let _ = testing::check_eq(super::Value::Float(2.75).as_int(), Some(2), "a float truncates")
+        let _ = testing::check_eq(super::Value::Float(super::nan()).as_int(), None, "NaN")
+        let _ = testing::check_eq(super::Value::Float(super::infinity()).as_int(), None, "infinity")
+        let _ = testing::check_eq(super::Value::Float(1e30).as_int(), None, "past i64")
+    }
+
+    #[test]
+    fn bytea_escape_format_reads_octal_bytes_and_refuses_one_past_a_byte() {
+        let _ = testing::check_eq(super::decode_bytea_text("a\\\\b\\377\\000").unwrap_or(#[]), #[97u8, 92, 98, 255, 0], "escapes")
+        let _ = testing::check(super::decode_bytea_text("\\400").is_err(), "\\400 is past a byte")
+        let _ = testing::check(super::decode_bytea_text("\\777").is_err(), "\\777 is past a byte")
+        let _ = testing::check(super::decode_bytea_text("\\08").is_err(), "a short escape")
+        let _ = testing::check_eq(super::decode_bytea_text("\\x00fF").unwrap_or(#[]), #[0u8, 255], "hex")
     }
 }

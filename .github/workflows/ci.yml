@@ -13,7 +13,7 @@ env:
   GOSSAMER_REPO: gossamer-lang/gossamer
   # A release tag (`v0.52.0`) pins the toolchain; `latest` tracks the
   # newest Gossamer release.
-  GOSSAMER_VERSION: latest
+  GOSSAMER_VERSION: v0.93.0
 
 jobs:
   # Formatting and lint say nothing about a server, so they run once and
@@ -22,7 +22,7 @@ jobs:
     name: fmt, lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install the Gossamer toolchain
         run: |
           curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ['14', '15', '16', '17']
+        postgres: ['15', '16', '17', '18', '19']
 
     services:
       postgres:
@@ -68,7 +68,7 @@ jobs:
       GOS_PGSQL_TCP_URL: host=127.0.0.1 port=5432 user=postgres password=gos_pgsql_test dbname=gos_pgsql_test
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install the Gossamer toolchain
         run: |
           curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
@@ -98,7 +98,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16
+        image: postgres:19
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: gos_pgsql_test
@@ -115,7 +115,7 @@ jobs:
       GOS_PGSQL_TEST_URL: host=127.0.0.1 port=5432 user=postgres password=gos_pgsql_test dbname=gos_pgsql_test
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install the Gossamer toolchain
         run: |
           curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
@@ -143,7 +143,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install the Gossamer toolchain
         run: |
           curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh

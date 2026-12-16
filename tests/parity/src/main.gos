@@ -13,10 +13,10 @@
 // The transcript carries no clock, no PID, and no server version, so a
 // difference between two runs is a difference between two tiers.
 
-use std::sync::channel_unbounded
-use std::{env, errors}
-
-use "github.com/gossamer-lang/pgsql-gos" as pgsql
+use {
+    std::{database::sql, env, errors, sync::channel_unbounded}
+    "github.com/gossamer-lang/pgsql-gos" as pgsql
+}
 
 fn main() -> Result<(), errors::Error> {
     let url = env::var("GOS_PGSQL_TEST_URL")
@@ -33,7 +33,40 @@ fn main() -> Result<(), errors::Error> {
     statement_cache(&mut db)?
     row_json(&mut db)?
     concurrent(url)?
+    through_std_sql(url)?
     Ok(())
+}
+
+// The driver reached through `std::database::sql`: bound values in, typed
+// values out, a transaction, and COPY.
+fn through_std_sql(url: String) -> Result<(), errors::Error> {
+    pgsql::driver::register()
+    let mut db = sql::open(pgsql::driver::NAME, url)?
+    db.execute("SET TIME ZONE 'UTC'", [])?
+    db.execute("DROP TABLE IF EXISTS parity_std_sql", [])?
+    db.execute("CREATE TABLE parity_std_sql (id serial, name text, n int8, f float8, ok bool, price numeric, data bytea, at timestamptz)", [])?
+    let mut tx = db.begin()?
+    tx.execute_params("INSERT INTO parity_std_sql (name, n, f, ok, price, data, at) VALUES ($1, $2, $3, $4, $5::numeric, $6, $7::timestamptz)", [
+        sql::Value::Text("ada"), sql::Value::Int(-9_007_199_254_740_993), sql::Value::Float(0.1), sql::Value::Bool(true)
+        sql::Value::Text("1.10"), sql::Value::Blob(#[0u8, 127, 255]), sql::Value::Text("2024-02-29T23:59:59.5Z")
+    ])?
+    tx.commit()?
+    let mut undone = db.begin()?
+    undone.execute("INSERT INTO parity_std_sql (name) VALUES ('undone')")?
+    undone.rollback()?
+    let copied = db.copy_in("COPY parity_std_sql (name, n) FROM STDIN", "bob\t2\n".as_bytes())?
+    println("std sql: copied {}", copied)
+    let mut rows = db.query("SELECT * FROM parity_std_sql ORDER BY id", [])?
+    println("std sql: {}", rows.columns().join(","))
+    while let Some(row) = rows.next_row()? {
+        let data = row.get_blob("data").unwrap_or(#[])
+        println("std sql: {} {} {:?} {:?} {:?} {} {:?}", row.get_text("name")?, row.get_i64("n")?
+            row.get_opt_f64("f")?, row.get_opt_bool("ok")?, row.get_opt_text("price")?
+            data.len(), row.get_opt_text("at")?)
+    }
+    rows.close()?
+    db.execute("DROP TABLE parity_std_sql", [])?
+    db.close()
 }
 
 // Connections opened from several goroutines under one limiter, which is

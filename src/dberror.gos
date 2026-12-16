@@ -3,9 +3,7 @@
 // branch on: it is stable across server versions and locales, while
 // `message` is localized.
 
-use std::errors
-
-use crate::buf
+use {std::{errors, strings}, crate::buf}
 
 // A message the server reports out of band or as a query failure.
 pub struct DbError {
@@ -151,7 +149,7 @@ pub fn sqlstate_of(e: errors::Error) -> String {
         if !text.starts_with("[") {
             continue
         }
-        let Some(end) = text.find("]") else { continue }
+        let Some(end) = strings::byte_find(text, "]") else { continue }
         let code = text.substring(1, end)
         if code.byte_len() == 5 {
             return code

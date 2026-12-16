@@ -10,8 +10,7 @@
 //
 //     GOS_PGSQL_URL='host=/var/run/postgresql dbname=gos_pgsql_test' gos run .
 
-use std::{env, errors, time}
-use pgsql_gos as pgsql
+use {std::{env, errors, time}, pgsql_gos as pgsql}
 
 const ROWS: i64 = 250_000
 const BATCH: i64 = 5_000
@@ -123,7 +122,7 @@ fn abandoning_a_read_leaves_the_connection_usable(
 }
 
 fn report(label: String, seen: i64, checksum: i64, started: i64) {
-    let elapsed = max(time::now_ms() - started, 1)
+    let elapsed = (time::now_ms() - started).max(1)
     println(
         "{} {} rows in {} ms ({} rows/s), checksum {}"
         label

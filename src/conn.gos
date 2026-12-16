@@ -8,9 +8,10 @@
 // LISTEN payload. Everything else is returned to the exchange that asked
 // for it.
 
-use std::{crypto::sha256, errors, fs, net, sync::channel_unbounded, time}
-
-use crate::{buf, config, dberror, oid, proto, sasl, temporal, value}
+use {
+    std::{crypto::sha256, errors, fs, net, sync::channel_unbounded, time}
+    crate::{buf, config, dberror, oid, proto, sasl, temporal, value}
+}
 
 // A socket, whichever family it was opened on. TLS upgrade replaces a TCP
 // socket in place; a Unix socket is already local and is never upgraded.
@@ -44,12 +45,23 @@ pub struct Column {
     pub wire_format: i64
 }
 
+// What one statement of a batch answered: its result columns, every row's
+// values one row after another (each `columns.len()` long), and the rows it
+// changed or returned.
+pub struct Answer {
+    pub columns: Vec<Column>
+    pub values: Vec<value::Value>
+    pub count: i64
+}
+
 // A prepared statement on the server.
 pub struct Statement {
     pub name: String
     // Parameter type OIDs, as the server inferred or the caller pinned them.
     pub param_oids: Vec<i64>
     pub columns: Vec<Column>
+    // Name index for `columns`, made once when the statement is prepared.
+    pub(package) index: Map<String, i64> = {}
 }
 
 impl Statement {
@@ -142,20 +154,25 @@ impl PgConn {
         }
     }
 
-    // Reads one more chunk into the inbox, compacting first so the buffer
-    // does not grow without bound across a long stream of messages.
+    // Reads one more chunk into the inbox. An inbox read to its end is
+    // replaced by the chunk outright, which is the usual case between
+    // replies; one holding part of a message keeps only that part, so the
+    // buffer does not grow without bound across a long stream of messages.
     fn fill(&mut self) -> Result<(), errors::Error> {
-        if self.inbox_pos > 0 {
-            self.inbox = buf::slice(self.inbox, self.inbox_pos, self.inbox.len())
-            self.inbox_pos = 0
-        }
         match socket_read(self.sock, READ_CHUNK) {
             Ok(chunk) => {
                 if chunk.len() == 0 {
                     self.closed = true
                     return Err(errors::new("server closed the connection"))
                 }
-                self.inbox.extend(chunk)
+                if self.inbox_pos >= self.inbox.len() {
+                    self.inbox = chunk
+                } else {
+                    let mut rest = buf::slice(self.inbox, self.inbox_pos, self.inbox.len())
+                    rest.extend(chunk)
+                    self.inbox = rest
+                }
+                self.inbox_pos = 0
                 Ok(())
             }
             Err(e) => {
@@ -176,9 +193,10 @@ impl PgConn {
         }
     }
 
-    // Takes one complete message out of the inbox, or `None` when more
-    // bytes are needed.
-    fn take_message(&mut self) -> Option<(i64, Vec<u8>)> {
+    // Takes one complete message out of the inbox as its tag and the inbox
+    // offsets its body spans, or `None` when more bytes are needed. The
+    // offsets hold until the next read refills the inbox.
+    fn take_frame(&mut self) -> Option<(i64, i64, i64)> {
         let available = self.inbox.len() - self.inbox_pos
         if available < 5 {
             return None
@@ -192,9 +210,16 @@ impl PgConn {
             return None
         }
         let tag = buf::u8_at(self.inbox, self.inbox_pos)
-        let body = buf::slice(self.inbox, self.inbox_pos + 5, self.inbox_pos + total)
+        let start = self.inbox_pos + 5
         self.inbox_pos += total
-        Some((tag, body))
+        Some((tag, start, self.inbox_pos))
+    }
+
+    // Takes one complete message out of the inbox, or `None` when more
+    // bytes are needed.
+    fn take_message(&mut self) -> Option<(i64, Vec<u8>)> {
+        let tag, start, end = self.take_frame()?
+        Some((tag, buf::slice(self.inbox, start, end)))
     }
 
     // One message, blocking until it arrives, with no interpretation.
@@ -211,16 +236,41 @@ impl PgConn {
     pub(package) fn recv(&mut self) -> Result<(i64, Vec<u8>), errors::Error> {
         loop {
             let tag, body = self.recv_raw()?
-            match tag {
-                proto::B_PARAMETER_STATUS => {
-                    let name, setting = parse_parameter_status(body)
-                    let _ = self.params.insert(name, setting)
-                }
-                proto::B_NOTICE_RESPONSE => self.notices.push(dberror::parse(body))
-                proto::B_NOTIFICATION_RESPONSE => self.pending.push(parse_notification(body))
-                _ => return Ok((tag, body))
+            if !self.absorb(tag, body) {
+                return Ok((tag, body))
             }
         }
+    }
+
+    // One message as its tag and the inbox offsets its body spans, with the
+    // asynchronous ones absorbed. The offsets hold until the next read.
+    fn recv_frame(&mut self) -> Result<(i64, i64, i64), errors::Error> {
+        loop {
+            match self.take_frame() {
+                Some(frame) => {
+                    let tag, start, end = frame
+                    if !is_asynchronous(tag) || !self.absorb(tag, buf::slice(self.inbox, start, end)) {
+                        return Ok(frame)
+                    }
+                }
+                None => self.fill()?
+            }
+        }
+    }
+
+    // Records a message the server may send at any time, answering whether
+    // `tag` is one.
+    fn absorb(&mut self, tag: i64, body: Vec<u8>) -> bool {
+        match tag {
+            proto::B_PARAMETER_STATUS => {
+                let name, setting = parse_parameter_status(body)
+                let _ = self.params.insert(name, setting)
+            }
+            proto::B_NOTICE_RESPONSE => self.notices.push(dberror::parse(body))
+            proto::B_NOTIFICATION_RESPONSE => self.pending.push(parse_notification(body))
+            _ => return false
+        }
+        true
     }
 
     // Puts the session's own read and write deadline on the socket, or
@@ -403,8 +453,8 @@ impl PgConn {
                     results.push(SimpleResult {
                         tag: tag_text
                         rows_affected: count
-                        columns: columns
-                        rows: rows
+                        columns
+                        rows
                     })
                     columns = #[]
                     rows = #[]
@@ -513,9 +563,10 @@ impl PgConn {
         match failure {
             Some(e) => Err(e.as_error())
             None => Ok(Statement {
-                name: name
+                name
                 param_oids: described_params
-                columns: columns
+                columns
+                index: column_index(columns)
             })
         }
     }
@@ -546,68 +597,9 @@ impl PgConn {
         params: Vec<value::Value>
         result_format: i64
     ) -> Result<Vec<u8>, errors::Error> {
-        if params.len() != statement.param_oids.len() && statement.param_oids.len() > 0 {
-            return Err(errors::newf(
-                "statement takes {} parameter(s) but {} were bound"
-                statement.param_oids.len()
-                params.len()
-            ))
-        }
-        let mut body: Vec<u8> = #[]
-        buf::put_cstr(&mut body, portal)
-        buf::put_cstr(&mut body, statement.name)
-
-        // Each parameter carries its own format code, so a `bytea` goes as
-        // binary while the rest go as text. The encodings are concatenated
-        // into one buffer with a length per parameter (-1 for SQL NULL),
-        // because the Bind message wants every format code before the first
-        // value and this keeps a single pass over the parameters.
-        let mut formats: Vec<i64> = #[]
-        let mut lengths: Vec<i64> = #[]
-        let mut blob: Vec<u8> = #[]
-        for param in params {
-            if param.is_null() {
-                formats.push(value::FORMAT_TEXT)
-                lengths.push(-1)
-                continue
-            }
-            let type_oid = if formats.len() < statement.param_oids.len() {
-                statement.param_oids[formats.len()]
-            } else {
-                0
-            }
-            match value::encode_binary(param, type_oid) {
-                Some(bytes) => {
-                    formats.push(value::FORMAT_BINARY)
-                    lengths.push(bytes.len())
-                    blob.extend(bytes)
-                }
-                None => {
-                    let text = param.render().as_bytes()
-                    formats.push(value::FORMAT_TEXT)
-                    lengths.push(text.len())
-                    blob.extend(text)
-                }
-            }
-        }
-
-        buf::put_i16(&mut body, formats.len())
-        for wire_format in formats {
-            buf::put_i16(&mut body, wire_format)
-        }
-        buf::put_i16(&mut body, lengths.len())
-        let mut offset = 0
-        for length in lengths {
-            buf::put_i32(&mut body, length)
-            if length > 0 {
-                buf::put_bytes(&mut body, buf::slice(blob, offset, offset + length))
-                offset += length
-            }
-        }
-        // One result format code applied to every column.
-        buf::put_i16(&mut body, 1)
-        buf::put_i16(&mut body, result_format)
-        Ok(proto::frame(proto::F_BIND, body))
+        let mut out: Vec<u8> = #[]
+        write_bind(&mut out, statement, portal, params, result_format)?
+        Ok(out)
     }
 
     // An Execute message for `portal`, fetching at most `max_rows` rows (0
@@ -644,7 +636,9 @@ impl PgConn {
         result_format: i64
     ) -> Result<RowStream, errors::Error> {
         self.ensure_ready()?
-        let portal = self.next_name("p")
+        // The unnamed portal: the Sync below ends it, and nothing names it
+        // again.
+        let portal = ""
         let bind_message = self.bind(statement, portal, params, result_format)?
         let mut out: Vec<u8> = #[]
         out.extend(bind_message)
@@ -664,11 +658,11 @@ impl PgConn {
         // Result columns come from the Describe done at prepare time; a
         // binary-format request re-labels them so decoding matches the wire.
         let columns = relabel_formats(statement.columns, result_format)
-        let index = column_index(columns)
+        let index = if statement.index.len() == columns.len() { statement.index } else { column_index(columns) }
         Ok(RowStream {
-            portal: portal
-            columns: columns
-            index: index
+            portal
+            columns
+            index
             done: false
             rows_affected: 0
             tag: ""
@@ -768,7 +762,7 @@ impl PgConn {
         self.drain_to_ready()?
         let columns = relabel_formats(statement.columns, result_format)
         let index = column_index(columns)
-        Ok(Portal { name: name, columns: columns, index: index, exhausted: false })
+        Ok(Portal { name, columns, index, exhausted: false })
     }
 
     // Fetches up to `batch_size` more rows from a portal. An answer shorter
@@ -870,6 +864,78 @@ impl PgConn {
         self.collect_counts()
     }
 
+    // Runs each statement of `statements` with the parameter set of the same
+    // position in one write, each followed by a Sync of its own, so every one
+    // is its own implicit transaction and a failure in one leaves the others
+    // untouched. The answers come back in order. An `Err` of the whole call
+    // means the connection failed and can carry nothing further.
+    pub fn run_batch(
+        &mut self
+        statements: Vec<Statement>
+        params: Vec<Vec<value::Value>>
+        result_format: i64
+    ) -> Result<Vec<Result<Answer, errors::Error>>, errors::Error> {
+        self.ensure_ready()?
+        // The whole batch is written into one buffer, each message where it
+        // goes.
+        let mut out: Vec<u8> = Vec::with_capacity(64 * statements.len())
+        let mut refused: Vec<Option<errors::Error>> = #[]
+        for i in 0..statements.len() {
+            match write_bind(&mut out, statements[i], "", params[i], result_format) {
+                Ok(()) => {
+                    write_execute_all(&mut out)
+                    let sync = buf::begin_frame(&mut out, proto::F_SYNC)
+                    buf::end_frame(&mut out, sync)
+                    refused.push(None)
+                }
+                Err(e) => refused.push(Some(e))
+            }
+        }
+        if !out.is_empty() {
+            self.send(out)?
+        }
+        let mut answers: Vec<Result<Answer, errors::Error>> = #[]
+        for i in 0..statements.len() {
+            match refused[i] {
+                Some(e) => answers.push(Err(e))
+                None => answers.push(self.read_answer(relabel_formats(statements[i].columns, result_format))?)
+            }
+        }
+        Ok(answers)
+    }
+
+    // Reads one statement's reply up to its ReadyForQuery: its rows, its
+    // count, or the error the server reported for it.
+    fn read_answer(&mut self, columns: Vec<Column>) -> Result<Result<Answer, errors::Error>, errors::Error> {
+        let mut cols = columns
+        let mut values: Vec<value::Value> = #[]
+        let mut count = 0
+        let mut failure: Option<dberror::DbError> = None
+        // Rows and counts are read where they lie in the inbox; only the
+        // messages a statement rarely gets are copied out.
+        loop {
+            let tag, start, end = self.recv_frame()?
+            match tag {
+                proto::B_DATA_ROW => decode_data_row_into(self.inbox, start, end, cols, &mut values)
+                proto::B_COMMAND_COMPLETE => count = proto::command_count_at(self.inbox, start, end)
+                proto::B_ROW_DESCRIPTION => cols = parse_row_description(buf::slice(self.inbox, start, end))
+                proto::B_ERROR_RESPONSE => {
+                    if failure.is_none() { failure = Some(dberror::parse(buf::slice(self.inbox, start, end))) }
+                }
+                proto::B_READY_FOR_QUERY => {
+                    self.tx_status = buf::u8_at(self.inbox, start)
+                    self.portal_open = false
+                    break
+                }
+                _ => ()
+            }
+        }
+        match failure {
+            Some(e) => Ok(Err(e.as_error()))
+            None => Ok(Ok(Answer { columns: cols, values, count }))
+        }
+    }
+
     // --- COPY -----------------------------------------------------
 
     // Starts a `COPY ... FROM STDIN`, answering the handle chunks are
@@ -896,7 +962,7 @@ impl PgConn {
             self.drain_to_ready()?
             return Err(errors::newf(
                 "COPY FROM STDIN expected, but the server answered message `{}`"
-                tag as char
+                proto::tag_text(tag)
             ))
         }
         Ok(CopyIn { done: false, sent: 0 })
@@ -1299,7 +1365,7 @@ pub struct Row {
 // Column name to position for a result set. A duplicated name keeps its
 // first position, which is what the server's own `SELECT` semantics imply.
 pub fn column_index(columns: Vec<Column>) -> Map<String, i64> {
-    let mut index: Map<String, i64> = Map::new()
+    let mut index: Map<String, i64> = {}
     for (position, column) in columns.iter().enumerate() {
         if index.get(column.name).is_none() {
             let _ = index.insert(column.name, position)
@@ -1312,7 +1378,7 @@ impl Row {
     // A row over `columns`, building the name index the accessors read.
     pub fn new(columns: Vec<Column>, values: Vec<value::Value>) -> Row {
         let index = column_index(columns)
-        Row { columns: columns, values: values, index: index }
+        Row { columns, values, index }
     }
 
     // Number of columns.
@@ -1641,7 +1707,79 @@ impl Row {
 // The same columns, labelled with the wire format the results were asked
 // for. A fresh list rather than a mutated copy: the description belongs to
 // the prepared statement, which may be shared with another portal.
+// Appends a Bind message to `out` binding `params` to `statement` as
+// `portal`, asking for every column in `result_format`. A statement whose
+// parameter count differs from the binding is refused with nothing written.
+//
+// Each parameter carries its own format code: binary where its value has a
+// binary form for the parameter's type, text otherwise. The codes come
+// before the values, so their places are reserved and each is filled in as
+// its value is written.
+fn write_bind(
+    out: &mut Vec<u8>
+    statement: Statement
+    portal: String
+    params: Vec<value::Value>
+    result_format: i64
+) -> Result<(), errors::Error> {
+    if params.len() != statement.param_oids.len() && statement.param_oids.len() > 0 {
+        return Err(errors::newf(
+            "statement takes {} parameter(s) but {} were bound"
+            statement.param_oids.len()
+            params.len()
+        ))
+    }
+    let frame = buf::begin_frame(out, proto::F_BIND)
+    buf::put_cstr(out, portal)
+    buf::put_cstr(out, statement.name)
+    buf::put_i16(out, params.len())
+    let formats = out.len()
+    for _ in 0..params.len() {
+        buf::put_i16(out, value::FORMAT_TEXT)
+    }
+    buf::put_i16(out, params.len())
+    for i in 0..params.len() {
+        let param = params[i]
+        let length = out.len()
+        if param.is_null() {
+            buf::put_i32(out, -1)
+            continue
+        }
+        buf::put_i32(out, 0)
+        let type_oid = if i < statement.param_oids.len() { statement.param_oids[i] } else { 0 }
+        if value::put_binary(out, param, type_oid) {
+            buf::set_i16_at(out, formats + 2 * i, value::FORMAT_BINARY)
+        } else {
+            buf::put_str(out, param.render())
+        }
+        buf::set_i32_at(out, length, out.len() - length - 4)
+    }
+    // One result format code applied to every column.
+    buf::put_i16(out, 1)
+    buf::put_i16(out, result_format)
+    buf::end_frame(out, frame)
+    Ok(())
+}
+
+// Appends an Execute message for the unnamed portal, fetching every row.
+fn write_execute_all(out: &mut Vec<u8>) {
+    let frame = buf::begin_frame(out, proto::F_EXECUTE)
+    buf::put_u8(out, 0)
+    buf::put_i32(out, 0)
+    buf::end_frame(out, frame)
+}
+
 fn relabel_formats(columns: Vec<Column>, wire_format: i64) -> Vec<Column> {
+    let mut matching = true
+    for column in columns {
+        if column.wire_format != wire_format {
+            matching = false
+            break
+        }
+    }
+    if matching {
+        return columns
+    }
     columns.map(|column| Column {
         name: column.name
         table_oid: column.table_oid
@@ -1649,7 +1787,7 @@ fn relabel_formats(columns: Vec<Column>, wire_format: i64) -> Vec<Column> {
         type_oid: column.type_oid
         type_modifier: column.type_modifier
         type_size: column.type_size
-        wire_format: wire_format
+        wire_format
     })
 }
 
@@ -1662,7 +1800,7 @@ pub fn parse_row_description(body: Vec<u8>) -> Vec<Column> {
     while i < count {
         let name, next = buf::cstr_at(body, offset)
         columns.push(Column {
-            name: name
+            name
             table_oid: buf::u32_at(body, next)
             column_id: buf::i16_at(body, next + 4)
             type_oid: buf::u32_at(body, next + 6)
@@ -1678,29 +1816,40 @@ pub fn parse_row_description(body: Vec<u8>) -> Vec<Column> {
 
 // Decodes a DataRow under the columns' types and formats.
 pub fn decode_data_row(body: Vec<u8>, columns: Vec<Column>) -> Vec<value::Value> {
-    let count = buf::i16_at(body, 0)
     let mut out: Vec<value::Value> = #[]
-    let mut offset = 2
+    decode_data_row_into(body, 0, body.len(), columns, &mut out)
+    out
+}
+
+// Decodes the DataRow body in bytes `start..end` of `b` under the columns'
+// types and formats, appending its values to `out`.
+fn decode_data_row_into(b: Vec<u8>, start: i64, end: i64, columns: Vec<Column>, out: &mut Vec<value::Value>) {
+    let count = buf::i16_at(b, start)
+    let mut offset = start + 2
     let mut i = 0
-    while i < count {
-        let length = buf::i32_at(body, offset)
+    while i < count && offset + 4 <= end {
+        let length = buf::i32_at(b, offset)
         offset += 4
         if length < 0 {
             out.push(value::Value::Null)
         } else {
-            let raw = buf::slice(body, offset, offset + length)
             let type_oid = if i < columns.len() { columns[i].type_oid } else { 0 }
             let wire_format = if i < columns.len() { columns[i].wire_format } else { value::FORMAT_TEXT }
             out.push(if wire_format == value::FORMAT_BINARY {
-                value::decode_binary(type_oid, raw)
+                value::decode_binary_at(type_oid, b, offset, offset + length)
             } else {
-                value::decode_text(type_oid, raw)
+                value::decode_text_at(type_oid, b, offset, offset + length)
             })
             offset += length
         }
         i += 1
     }
-    out
+}
+
+// Whether the server may send a message with `tag` at any time, between the
+// replies a statement expects.
+fn is_asynchronous(tag: i64) -> bool {
+    tag == proto::B_PARAMETER_STATUS || tag == proto::B_NOTICE_RESPONSE || tag == proto::B_NOTIFICATION_RESPONSE
 }
 
 // The name and setting a ParameterStatus reports.
@@ -1714,7 +1863,7 @@ fn parse_notification(body: Vec<u8>) -> Notification {
     let pid = buf::i32_at(body, 0)
     let channel, next = buf::cstr_at(body, 4)
     let payload, _ = buf::cstr_at(body, next)
-    Notification { channel: channel, payload: payload, pid: pid }
+    Notification { channel, payload, pid }
 }
 
 // --- connecting ---------------------------------------------------
@@ -1841,10 +1990,10 @@ pub fn connect_host(
 ) -> Result<PgConn, errors::Error> {
     let sock = open_socket(host, cfg.connect_timeout_ms)?
     let mut conn = PgConn {
-        sock: sock
+        sock
         inbox: #[]
         inbox_pos: 0
-        params: Map::new()
+        params: {}
         backend_pid: 0
         backend_secret: 0
         tx_status: proto::TX_IDLE
@@ -1853,7 +2002,7 @@ pub fn connect_host(
         closed: false
         portal_open: false
         name_counter: 0
-        host: host
+        host
         tls: false
         socket_timeout_ms: cfg.socket_timeout_ms
         opened_at_ms: time::now_ms()
@@ -2052,7 +2201,7 @@ fn authenticate(conn: &mut PgConn, cfg: config::Config) -> Result<(), errors::Er
         if tag != proto::B_AUTHENTICATION {
             return Err(errors::newf(
                 "expected an authentication message, got `{}`"
-                tag as char
+                proto::tag_text(tag)
             ))
         }
         let kind = buf::i32_at(body, 0)
@@ -2292,10 +2441,10 @@ mod conn_tests {
 
     fn column(name: String, type_oid: i64) -> super::Column {
         super::Column {
-            name: name
+            name
             table_oid: 0
             column_id: 0
-            type_oid: type_oid
+            type_oid
             type_modifier: -1
             type_size: -1
             wire_format: value::FORMAT_TEXT

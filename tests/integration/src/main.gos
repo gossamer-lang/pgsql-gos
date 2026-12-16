@@ -15,10 +15,11 @@
 // that returns them: `check_ok` records the failure, so a step that fails
 // reports as one rather than as a test that ended early.
 
-use std::sync::channel_unbounded
-use std::{env, errors, testing, time}
-
-use "github.com/gossamer-lang/pgsql-gos" as pgsql
+use {
+    std::sync::channel_unbounded
+    std::{env, errors, testing, time}
+    "github.com/gossamer-lang/pgsql-gos" as pgsql
+}
 
 fn test_url() -> String {
     match env::var("GOS_PGSQL_TEST_URL") {

@@ -16,9 +16,7 @@
 //
 //     gos run . --selftest
 
-use std::http::router
-use std::{env, errors, http, time}
-use pgsql_gos as pgsql
+use {std::http::router, std::{env, errors, http, time}, pgsql_gos as pgsql}
 
 const MAX_CONNECTIONS: i64 = 8
 
@@ -76,7 +74,7 @@ fn health(limiter: pgsql::pool::Limiter) -> http::Response {
 // The rows go out as the JSON the driver renders them as, typed by each
 // column's own OID, so nothing here has to know the column types.
 fn list_widgets(limiter: pgsql::pool::Limiter, request: http::Request) -> http::Response {
-    let limit = clamp(query_param(request, "limit").to_i64().unwrap_or(50), 1, 500)
+    let limit = query_param(request, "limit").to_i64().unwrap_or(50).clamp(1, 500)
     let Ok(acquired) = limiter.acquire() else {
         return problem(503, "no connection available")
     }

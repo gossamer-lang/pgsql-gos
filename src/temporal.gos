@@ -10,9 +10,7 @@
 // a binary reading, so a column decodes to the same value in either wire
 // format.
 
-use std::errors
-
-use crate::buf
+use {std::errors, crate::buf}
 
 // Days from 1970-01-01 to 2000-01-01, the epoch PostgreSQL's binary date
 // and timestamp representations count from.
@@ -118,7 +116,7 @@ impl Date {
     // The date `days` after 1970-01-01.
     pub fn from_unix_days(days: i64) -> Date {
         let year, month, day = civil_from_days(days)
-        Date { year: year, month: month, day: day, bound: Bound::Finite }
+        Date { year, month, day, bound: Bound::Finite }
     }
 
     // Days from 1970-01-01 to this date; 0 for either infinity, which has
@@ -188,7 +186,7 @@ impl Display for Date {
 pub fn parse_date(text: String) -> Result<Date, errors::Error> {
     let t = text.trim()
     if let Some(bound) = infinite_bound(t) {
-        return Ok(Date { year: 0, month: 1, day: 1, bound: bound })
+        return Ok(Date { year: 0, month: 1, day: 1, bound })
     }
     let body, is_bc = strip_era(t)
     let year, month, day, rest = read_civil_date(body)?
@@ -197,8 +195,8 @@ pub fn parse_date(text: String) -> Result<Date, errors::Error> {
     }
     Ok(Date {
         year: if is_bc { 1 - year } else { year }
-        month: month
-        day: day
+        month
+        day
         bound: Bound::Finite
     })
 }
@@ -210,9 +208,9 @@ impl Time {
     pub fn from_day_micros(micros: i64) -> Time {
         let hour, minute, second, rest = split_day_micros(micros)
         Time {
-            hour: hour
-            minute: minute
-            second: second
+            hour
+            minute
+            second
             micros: rest
             offset_minutes: None
         }
@@ -262,10 +260,10 @@ pub fn parse_time(text: String) -> Result<Time, errors::Error> {
     let hour, minute, second, micros, rest = read_clock(t)?
     let offset = parse_offset(rest)?
     Ok(Time {
-        hour: hour
-        minute: minute
-        second: second
-        micros: micros
+        hour
+        minute
+        second
+        micros
         offset_minutes: offset
     })
 }
@@ -280,12 +278,12 @@ impl Timestamp {
         let year, month, day = civil_from_days(days)
         let hour, minute, second, fraction = split_day_micros(rest)
         Timestamp {
-            year: year
-            month: month
-            day: day
-            hour: hour
-            minute: minute
-            second: second
+            year
+            month
+            day
+            hour
+            minute
+            second
             micros: fraction
             offset_minutes: Some(0)
             bound: Bound::Finite
@@ -412,7 +410,7 @@ pub fn parse_timestamp(text: String) -> Result<Timestamp, errors::Error> {
             second: 0
             micros: 0
             offset_minutes: None
-            bound: bound
+            bound
         })
     }
     let body, is_bc = strip_era(t)
@@ -431,8 +429,8 @@ pub fn parse_timestamp(text: String) -> Result<Timestamp, errors::Error> {
     if clock_text == "" {
         return Ok(Timestamp {
             year: if is_bc { 1 - year } else { year }
-            month: month
-            day: day
+            month
+            day
             hour: 0
             minute: 0
             second: 0
@@ -445,12 +443,12 @@ pub fn parse_timestamp(text: String) -> Result<Timestamp, errors::Error> {
     let offset = parse_offset(rest)?
     Ok(Timestamp {
         year: if is_bc { 1 - year } else { year }
-        month: month
-        day: day
-        hour: hour
-        minute: minute
-        second: second
-        micros: micros
+        month
+        day
+        hour
+        minute
+        second
+        micros
         offset_minutes: offset
         bound: Bound::Finite
     })
@@ -461,7 +459,7 @@ pub fn parse_timestamp(text: String) -> Result<Timestamp, errors::Error> {
 impl Interval {
     // An interval of `micros` alone, leaving months and days at zero.
     pub fn from_micros(micros: i64) -> Interval {
-        Interval { months: 0, days: 0, micros: micros }
+        Interval { months: 0, days: 0, micros }
     }
 
     // True when every component is zero.
@@ -561,7 +559,7 @@ pub fn parse_interval(text: String) -> Result<Interval, errors::Error> {
     if ago {
         return Ok(Interval { months: -months, days: -days, micros: -micros })
     }
-    Ok(Interval { months: months, days: days, micros: micros })
+    Ok(Interval { months, days, micros })
 }
 
 // `P1Y2M3DT4H5M6.5S`, the ISO 8601 duration form.
@@ -573,10 +571,11 @@ fn parse_iso_interval(text: String) -> Result<Interval, errors::Error> {
     let mut micros = 0
     let mut digits = ""
     let mut in_time = false
-    let n = body.byte_len()
+    let raw = body.bytes()
+    let n = raw.len()
     let mut i = 1
     while i < n {
-        let c = body.byte_at(i)
+        let c = raw[i]
         if c == 84 {
             in_time = true
             digits = ""
@@ -609,7 +608,7 @@ fn parse_iso_interval(text: String) -> Result<Interval, errors::Error> {
     if negated {
         return Ok(Interval { months: -months, days: -days, micros: -micros })
     }
-    Ok(Interval { months: months, days: days, micros: micros })
+    Ok(Interval { months, days, micros })
 }
 
 fn require_count(parsed: Option<i64>, digits: String) -> Result<i64, errors::Error> {
@@ -624,7 +623,7 @@ impl Uuid {
         if bytes.len() != 16 {
             return Err(errors::newf("a uuid is 16 bytes, not {}", bytes.len()))
         }
-        Ok(Uuid { bytes: bytes })
+        Ok(Uuid { bytes })
     }
 
     // The UUID's hexadecimal digits with no hyphens.
@@ -636,7 +635,7 @@ impl Uuid {
 impl PartialOrd for Uuid {
     // Byte order, which is the order the canonical text form sorts in too.
     fn cmp(&self, other: Uuid) -> i64 {
-        let shorter = min(self.bytes.len(), other.bytes.len())
+        let shorter = self.bytes.len().min(other.bytes.len())
         for position in 0..shorter {
             let ordering = compare(self.bytes[position] as i64, other.bytes[position] as i64)
             if ordering != 0 {
@@ -793,7 +792,7 @@ fn infinite_timestamp(bound: Bound) -> Timestamp {
         second: 0
         micros: 0
         offset_minutes: None
-        bound: bound
+        bound
     }
 }
 

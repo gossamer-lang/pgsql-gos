@@ -4,11 +4,11 @@
 
 A PostgreSQL driver written entirely in Gossamer.
 
-The driver speaks the PostgreSQL frontend/backend protocol (version 3.0)
-directly over a TCP or Unix socket. There is no libpq, no Rust binding, and
-nothing outside the Gossamer standard library: the wire framing, SASL
-authentication, the extended query protocol, COPY, LISTEN/NOTIFY, and the
-type codec are all Gossamer source in `src/`.
+The driver speaks the PostgreSQL protocol (version 3.0) directly over a TCP
+or Unix socket. It uses no libpq, no Rust binding, and nothing outside the
+Gossamer standard library: the message framing, SASL authentication, the
+extended query protocol, COPY, LISTEN/NOTIFY, and the type codec are all
+Gossamer code in `src/`.
 
 ```gossamer
 use std::errors
@@ -35,19 +35,18 @@ fn main() -> Result<(), errors::Error> {
 ```toml
 # project.toml
 [dependencies]
-"github.com/gossamer-lang/pgsql-gos" = { git = "https://github.com/gossamer-lang/pgsql-gos" tag="v0.1.2" }
+"github.com/gossamer-lang/pgsql-gos" = { git = "https://github.com/gossamer-lang/pgsql-gos", tag = "v0.2.0" }
 ```
 
-The whole surface is reached through the imported module; the driver's
-submodules (`value`, `temporal`, `conn`, `client`, `config`, `oid`, `rowmap`,
-`pool`) are reachable under it when you need a type by name
-(`pgsql::value::Value`, `pgsql::temporal::Timestamp`, `pgsql::conn::Row`).
+Everything is available through the imported module. The submodules
+(`value`, `temporal`, `conn`, `client`, `config`, `oid`, `rowmap`, `pool`)
+are there when you need a type by name (`pgsql::value::Value`,
+`pgsql::temporal::Timestamp`, `pgsql::conn::Row`).
 
 ## Connecting
 
-Both spellings libpq accepts work, and anything a parameter does not name
-falls back to the standard `PG*` environment variable and then to libpq's own
-default:
+Both libpq formats work: a keyword string and a URI. A parameter you leave
+out falls back to its `PG*` environment variable, then to libpq's default:
 
 ```gossamer
 pgsql::connect("host=localhost port=5432 user=me password=secret dbname=app")?
@@ -60,72 +59,69 @@ pgsql::connect("host=a.example.com,b.example.com dbname=app \
 Recognized parameters: `host`, `port`, `user`, `password`, `dbname`,
 `sslmode`, `sslrootcert`, `channel_binding`, `application_name`,
 `target_session_attrs`, `connect_timeout`, `socket_timeout`,
-`statement_timeout`, `options`. Anything else is sent as a session setting in
-the startup message, so `search_path=app,public` reaches the server as one.
+`statement_timeout`, `options`. Any other parameter is sent to the server as a
+session setting at startup, so `search_path=app,public` works.
 
-`pgsql::parse_config` answers the parsed parameters when you want to adjust
-them before connecting.
+`pgsql::parse_config` returns the parsed parameters if you want to change them
+before connecting.
 
 ### Deadlines
 
-Three parameters bound three different things, and a program that wants a
-query to fail rather than hang usually wants the last two:
+Three parameters limit three different waits. A program that wants a query to
+fail instead of hanging usually wants the last two:
 
-| Parameter | Unit | Bounds |
+| Parameter | Unit | Limits |
 |---|---|---|
-| `connect_timeout` | seconds | opening the session: the dial, the TLS handshake, and authentication. Nothing after it. |
-| `socket_timeout` | seconds | one socket read or write once the session is up, which is what catches a peer that stopped answering without closing. |
-| `statement_timeout` | milliseconds | the server's own `statement_timeout`, so a long query is cancelled by the server and reports `57014`. |
+| `connect_timeout` | seconds | Connecting: the dial, the TLS handshake, and authentication. Nothing after that. |
+| `socket_timeout` | seconds | Each socket read or write after connecting. It catches a server that stops responding without closing the connection. |
+| `statement_timeout` | milliseconds | The server's `statement_timeout`: the server cancels a long query, which reports `57014`. |
 
 ```gossamer
 pgsql::connect("host=db.example.com dbname=app \
                 connect_timeout=5 socket_timeout=30 statement_timeout=10000")?
 ```
 
-`connect_timeout` is libpq's parameter and means what libpq means by it: a
-query that outlasts it still runs. It bounds each host in a multi-host list
-separately, so a dead first host costs that deadline rather than however long
-the OS takes to give up on the address.
+`connect_timeout` works as in libpq: it limits connecting only, so a query
+that runs longer is not affected. It applies to each host in a multi-host list
+separately, so an unreachable first host fails after that time instead of
+waiting for the operating system to give up.
 
-`socket_timeout` is this driver's own, in seconds beside `connect_timeout`.
-libpq reaches the same end through `tcp_user_timeout` and the keepalive
-settings, which need socket options `std::net` does not expose; a read
-deadline is what it does expose. A connection that hits it is not reusable -
-the exchange was abandoned part-way - so it reports and closes. It has no
-effect on a Unix-socket connection, which carries no read deadline; a local
-peer that dies closes the socket rather than going silent.
+`socket_timeout` is specific to this driver. libpq gets the same effect with
+`tcp_user_timeout` and keepalive settings, which need socket options
+`std::net` does not offer, so this driver uses a read deadline instead. A
+connection that times out is closed, because the exchange stopped part-way.
+It has no effect on a Unix socket, which has no read deadline; a local server
+that dies closes the socket instead of going silent.
 
-`statement_timeout` travels in the startup message rather than as a `SET`
-after it, so it is the session's own default and survives a `RESET ALL`.
+`statement_timeout` is sent at startup instead of with a later `SET`, so it is
+the session default and survives `RESET ALL`.
 
 ### TLS
 
-`sslmode` behaves as libpq documents it: `disable`, `prefer` (the default),
-`require`, `verify-ca`, and `verify-full`. `require` encrypts without
-vouching for the certificate; `verify-ca` and `verify-full` check the chain,
-and `sslrootcert` supplies a PEM root when the system store is not the right
-one. A Unix-socket connection is local and is not upgraded.
+`sslmode` works as in libpq: `disable`, `prefer` (the default), `require`,
+`verify-ca`, and `verify-full`. `require` encrypts without checking the
+certificate; `verify-ca` and `verify-full` check it, and `sslrootcert` names a
+PEM root certificate to use instead of the system store. A Unix-socket
+connection is local and does not use TLS.
 
 ### Authentication
 
-Trust, cleartext password, MD5, and SCRAM-SHA-256 all work. The SCRAM
-exchange verifies the server's signature before the session is treated as
-authenticated, so a server that cannot prove it holds the stored verifier is
-rejected.
+Trust, cleartext password, MD5, and SCRAM-SHA-256 all work. With SCRAM, the
+driver checks the server's signature before accepting the session, so a server
+that does not know the stored password verifier is rejected.
 
-SCRAM channel binding (`SCRAM-SHA-256-PLUS`) binds the exchange to the TLS
-connection it runs over, so an exchange relayed to a different connection
-fails rather than succeeding elsewhere. It is chosen whenever both ends can:
-the server offers it and the connection presented a certificate to bind to.
-`tls-server-end-point` is the binding type, hashing the server's certificate
-with SHA-256. `channel_binding=require` refuses to authenticate without it
-and says why - a plain connection has no certificate to bind to. GSSAPI and
-SSPI are reported as unsupported. See [what the driver does not
+SCRAM channel binding (`SCRAM-SHA-256-PLUS`) ties authentication to the TLS
+connection, so an exchange relayed through another connection fails. It is
+used whenever the server offers it and the connection has a server
+certificate. The binding type is `tls-server-end-point`, which hashes the
+server's certificate with SHA-256. `channel_binding=require` refuses to
+authenticate without it and explains why; a plain connection has no
+certificate. GSSAPI and SSPI are reported as unsupported. See [what the driver does not
 do](#what-the-driver-does-not-do).
 
 ## Values
 
-A parameter is a `value::Value`, built with the constructors on the package:
+A parameter is a `value::Value`, built with these functions:
 
 ```gossamer
 pgsql::null()            pgsql::boolean(true)     pgsql::int(42)
@@ -137,13 +133,11 @@ pgsql::timestamp(at)     pgsql::date(day)         pgsql::time(clock)
 pgsql::interval(span)    pgsql::uuid(id)          pgsql::json("{\"a\": 1}")
 ```
 
-`numeric` takes the digits themselves, so an exact decimal is never rounded
-through a float. `text` binds any type whose text form you already have - an
-`inet`, a range, a geometric type - which is exactly what the server reads
-for those.
+`numeric` takes the digits as text, so an exact decimal is never rounded
+through a float. `text` binds any type you have as text, such as an `inet`, a
+range, or a geometric type; the server parses it.
 
-A column reads back through the accessors on `Row`, by index (`_at`) or by
-name (`_of`):
+Read a column with the methods on `Row`, by index (`_at`) or by name (`_of`):
 
 ```gossamer
 row.i64_of("id")?         row.f64_of("ratio")?      row.bool_of("active")?
@@ -155,15 +149,15 @@ row.interval_of("span")?  row.uuid_of("id")?        row.system_time_of("at")?
 row.opt_i64_of("score")?  row.opt_text_of("note")?  row.is_null_of("note")
 ```
 
-Every non-NULL value has a text form, so `text_of` always answers something
-faithful: `numeric` keeps every digit, and a type the driver has no more
-specific reading for arrives exactly as the server wrote it.
+Every non-NULL value has a text form, so `text_of` always works: `numeric`
+keeps every digit, and a type with no specific method arrives exactly as the
+server wrote it.
 
 ### Dates, times, intervals, and UUIDs
 
 `timestamp`, `timestamptz`, `date`, `time`, `timetz`, `interval`, and `uuid`
-decode to types of their own, in either wire format, at the resolution the
-server keeps them:
+decode to dedicated types, in either wire format, at the server's
+resolution:
 
 ```gossamer
 let at = row.timestamp_of("created_at")?
@@ -174,10 +168,9 @@ at.to_rfc3339()              // "2026-08-16T12:34:56.789012Z"
 at.to_utc()  at.date()  at.time()
 ```
 
-An `interval` keeps the three components PostgreSQL stores separately,
-because no fixed conversion between them exists: a month is not a fixed
-number of days, and a day is not a fixed number of hours across a DST
-boundary.
+An `interval` keeps the three parts PostgreSQL stores separately, because
+they do not convert exactly: a month is not a fixed number of days, and a day
+is not a fixed number of hours across a daylight-saving change.
 
 ```gossamer
 let span = row.interval_of("age")?
@@ -185,14 +178,13 @@ span.months  span.days  span.micros
 span.to_approximate_micros()   // a month as 30 days, when you have decided to
 ```
 
-`infinity` and `-infinity` are values `timestamp` and `date` admit, and they
-survive both directions in both wire formats (`at.bound`).
+`timestamp` and `date` can be `infinity` or `-infinity`, and both read and
+bind correctly in both wire formats (`at.bound`).
 
-Ordering is by the instant a value names, not by its fields: two timestamps
-in different zones name their instants with different civil fields, and
-either infinity belongs at the end of the order rather than at year zero.
-Read it with `a.is_before(b)` / `a.is_after(b)`, and sort a sequence by the
-epoch reading:
+Values compare by the moment they represent, not by their fields: two
+timestamps in different zones have different clock fields for the same
+moment, and the infinities sort at the ends. Compare with `a.is_before(b)` /
+`a.is_after(b)`, and sort by the Unix time:
 
 ```gossamer
 let at = row.timestamp_of("created_at")?
@@ -200,16 +192,16 @@ at.is_before(deadline)      at.is_after(start)
 rows.sort_by_key(|row| row.timestamp_of("created_at")?.to_unix_micros())
 ```
 
-A `uuid` is its sixteen bytes, rendered canonically by `to_string`.
-`std::time` counts milliseconds, so `row.system_time_of` is there when you
-need that type - it drops the microsecond digits `timestamp_of` keeps.
+A `uuid` is its 16 bytes; `to_string` writes the standard form. `std::time`
+counts milliseconds, so `row.system_time_of` returns that type when you need
+it, dropping the microseconds `timestamp_of` keeps.
 
 ### Rows as JSON
 
 A row renders as a JSON object keyed by column name, with each value typed by
-its column's own OID - integers and floats as numbers, `numeric` as a string
-so every digit survives, `json` and `jsonb` spliced as the documents they
-are, `bytea` as an array of bytes, an array column as a JSON array:
+its column: integers and floats as numbers, `numeric` as a string so no digit
+is lost, `json` and `jsonb` inserted as they are, `bytea` as an array of
+bytes, and an array column as a JSON array:
 
 ```gossamer
 db.query_json("SELECT id, name FROM people", #[])?      // [{"id":1,...},...]
@@ -217,8 +209,7 @@ db.query_one_json("SELECT ... WHERE id = $1", #[id])?   // {"id":1,...}
 pgsql::row_json(row)   pgsql::rows_json(rows)
 ```
 
-That is also how a row reaches a struct of your own, since Gossamer derives
-nothing for a user type:
+To read a row into a struct, decode its JSON:
 
 ```gossamer
 use std::encoding::json
@@ -229,16 +220,10 @@ let row = db.query_one("SELECT id, name FROM people WHERE id = $1", #[id])?
 let person = json::decode::<Person>(pgsql::row_json(row))
 ```
 
-The decode has to live in your own program rather than in the driver:
-`typeInfo::<T>()` reflects only in the entry file of the program that names
-`T`, so a mapper written in this package could not see the fields it maps.
-A NULL column reaches an `Option` field as `None`; a present value reaching
-one does not currently arrive wrapped in `Some`, which is `json::decode`'s
-own reading, so read a nullable column through `row.opt_text_of` and its
-siblings until that settles.
-For the other direction, `pgsql::insert_sql`, `select_sql`, `update_sql`, and
-`placeholders` build the statement from a column list, leaving your mapping
-function the parameter list alone:
+A NULL column decodes to `None` in an `Option` field, and a value to `Some`.
+For writing, `pgsql::insert_sql`, `select_sql`, `update_sql`, and
+`placeholders` build the statement from a column list, so you only supply the
+parameters:
 
 ```gossamer
 let columns: Vec<String> = #["id", "name"]
@@ -250,11 +235,11 @@ db.execute(
 
 ### Wire formats
 
-Results arrive in text format by default, which every PostgreSQL type has.
-`db.set_result_format(pgsql::value::FORMAT_BINARY)` switches to binary for the
-types that carry a binary reading here (integers, floats, `bool`, `bytea`,
-character data, `json`/`jsonb`, `uuid`, `numeric`, and arrays of those).
-Parameters go as text except a `bytea`, which goes as binary.
+Results arrive in text format by default, which every PostgreSQL type
+supports. `db.set_result_format(pgsql::value::FORMAT_BINARY)` switches to
+binary for the types the driver decodes in binary: integers, floats, `bool`,
+`bytea`, text, `json`/`jsonb`, `uuid`, `numeric`, and arrays of these.
+Parameters are sent as text, except `bytea`, which is sent as binary.
 
 ## Statements
 
@@ -269,11 +254,11 @@ db.batch_execute(sql)?             // DDL or a script, no parameters
 db.simple_query(sql)?              // every result set of a multi-statement query
 ```
 
-A parameterized call prepares its statement on first use and caches it by SQL
-text, so a repeated query costs one round trip. The cache holds 256
-statements, evicts the least recently used, and deallocates what it evicts on
-the server, so a program generating unbounded SQL text keeps a bounded number
-of plans on both sides:
+A call with parameters prepares its statement the first time and caches it
+by SQL text, so repeating a query takes one round trip. The cache holds 256
+statements. It evicts the least recently used one and deallocates it on the
+server, so a program that generates SQL keeps a limited number of plans on
+both sides:
 
 ```gossamer
 db.set_statement_cache_capacity(1_000)   // or 0 to prepare every call
@@ -282,19 +267,15 @@ db.clear_statement_cache()               // drop them all, on both sides
 db.set_statement_cache(false)            // off entirely
 ```
 
-A schema change under a cached statement is answered rather than reported. A
-migration moves the result shape out from under a plan the server built, and
-it says so with `0A000`, or with `26000` once it has dropped the statement
-outright; either way the driver forgets what it cached, prepares the
-statement against the schema as it now stands, and runs the call once more.
-Without that, every migration costs one failed query per connection per
-cached statement. A failure of any other kind is reported as it stands, and
-inside a transaction so is this one - the block is already in its aborted
-state there, where the server accepts only a rollback, so the recovery is the
-caller's.
+A migration can change the result of a cached statement. The server then
+reports `0A000`, or `26000` if it dropped the statement. The driver clears its
+cache, prepares the statement again against the new schema, and retries the
+call, so a migration does not cause failed queries. Other errors are reported
+as they are. Inside a transaction this one is reported too: the transaction
+has already failed, and only the caller can roll it back.
 
-`db.prepare` / `db.prepare_typed` hand you the statement (with its parameter
-OIDs and column descriptions) when you want to hold it yourself.
+`db.prepare` / `db.prepare_typed` return the statement, with its parameter
+types and column descriptions, if you want to keep it yourself.
 
 For a result too large to hold at once, stream it:
 
@@ -308,8 +289,9 @@ loop {
 }
 ```
 
-Reaching the end leaves the connection ready. `db.close_stream(&mut rows)`
-abandons one early and drains whatever the server was still sending.
+After the last row, the connection is ready for the next call.
+`db.close_stream(&mut rows)` stops early and discards the rest of the
+result.
 
 A server-side portal fetches in batches inside a transaction:
 
@@ -325,7 +307,49 @@ db.commit(&mut tx)?
 ```
 
 `db.pipeline(sql_list, param_sets)` sends several statements before reading
-any reply, for a batch of writes in one round trip.
+the replies, so a batch of writes takes one round trip.
+
+## Through `std::database::sql`
+
+The driver registers with Gossamer's standard SQL interface as `postgres`, so
+a program opens PostgreSQL like any other database:
+
+```gossamer
+use {std::{database::sql, errors}, pgsql_gos as pgsql}
+
+fn main() -> Result<(), errors::Error> {
+    pgsql::driver::register()
+    let mut db = sql::open("postgres", "host=/var/run/postgresql dbname=app")?
+    db.execute("INSERT INTO people (name, age) VALUES ($1, $2)", [
+        sql::Value::Text("Ada"), sql::Value::Int(36)
+    ])?
+    let mut rows = db.query("SELECT id FROM people WHERE name = $1", [sql::Value::Text("Ada")])?
+    while let Some(row) = rows.next_row()? {
+        println("{}", row.get_i64("id")?)
+    }
+    rows.close()?
+    db.close()
+}
+```
+
+Placeholders are PostgreSQL's `$1`, `$2`. A connection is one session: its
+statements and result sets take turns on the socket, and a query reads all its
+rows before returning. Transactions (`db.begin()`, `begin_with(level)`),
+`copy_in` / `copy_out`, and `listen` / `poll_notification` all work.
+`last_insert_id()` returns `None`; use `INSERT .. RETURNING id` to get a new
+row's id. A `numeric` comes back as exact text, a `timestamp` / `timestamptz`
+as RFC 3339 text, `bytea` as a blob, and any other non-scalar type as the text
+PostgreSQL writes for it.
+
+`driver::Pipelined { sessions: n }` is the same driver for a server that many
+goroutines query at once. Its connections are free to open and share `n`
+sessions per server. Statements waiting for a session are sent together, with
+one write and one read per batch. Each statement runs in its own implicit
+transaction, so an error in one does not affect the rest of the batch. A
+connection that starts a transaction, a copy, or a listener gets a session to
+itself until it finishes. There is no background goroutine: whichever
+goroutine finds a session free runs the next batch. `pipeline::share(url)`
+gives you the shared session without the `sql` driver.
 
 ## Transactions
 
@@ -350,14 +374,9 @@ options.read_only = false
 options.deferrable = false
 ```
 
-Built from `defaults()` rather than written as a literal: a struct literal of
-a type from another module does not currently lower to LLVM, so a program
-that spells it out compiles under `gos run` and fails under `gos build
---release`. `examples/resilience` uses this form.
-
-A statement that fails inside a transaction poisons it until a rollback -
-that is the server's rule, not the driver's - so pair a fallible step with a
-savepoint when the transaction should survive it.
+A failed statement inside a transaction makes the rest of it fail until a
+rollback. That is PostgreSQL's rule, so put a step that may fail behind a
+savepoint when the transaction should continue.
 
 ## COPY
 
@@ -368,12 +387,11 @@ db.copy_out("COPY people TO STDOUT")?                           // raw bytes
 db.copy_out_lines("COPY people TO STDOUT")?                     // split into lines
 ```
 
-`copy_in_rows` renders each row in COPY's text format, escaping tabs,
-newlines, backslashes, and NULL, and sends in batches rather than assembling
-one payload.
+`copy_in_rows` writes each row in COPY's text format, escaping tabs,
+newlines, backslashes, and NULL, and sends the rows in batches.
 
-A load too large to hold at once streams a chunk at a time. A chunk needs no
-relation to a row boundary - the server reassembles the stream:
+A load too large for memory can be sent in chunks. A chunk does not have to
+end at a row boundary; the server joins the stream:
 
 ```gossamer
 let mut copy = db.copy_in_begin("COPY people (name, age) FROM STDIN")?
@@ -383,10 +401,11 @@ for batch in batches {
 let rows = db.copy_in_end(&mut copy)?
 ```
 
-`db.copy_in_abort(&mut copy, reason)` gives up part-way, and the server
-commits none of it.
+`db.copy_in_abort(&mut copy, reason)` stops part-way, and the server keeps
+none of it.
 
-A result too large to hold reads the same way, by chunk or by line:
+A result too large for memory can be read the same way, by chunk or by
+line:
 
 ```gossamer
 let mut copy = db.copy_out_begin("COPY people TO STDOUT")?
@@ -395,8 +414,8 @@ while let Some(line) = db.copy_out_line(&mut copy)? {
 }
 ```
 
-Reaching the end leaves the connection ready; `db.copy_out_end(&mut copy)`
-abandons one early and drains whatever the server was still sending.
+After the last line, the connection is ready for the next call.
+`db.copy_out_end(&mut copy)` stops early and discards the rest.
 
 ## LISTEN / NOTIFY
 
@@ -409,14 +428,13 @@ match db.poll_notification(5_000)? {
 }
 ```
 
-A notification that arrives during any other exchange is queued rather than
-lost; `db.take_notification()` drains the queue without touching the socket.
-Channel names are quoted, so a name from outside the program cannot end the
-statement.
+A notification that arrives during another call is queued, not lost;
+`db.take_notification()` reads the queue without touching the socket. Channel
+names are quoted, so a name from user input cannot inject SQL.
 
 ## Cancelling a query
 
-A cancel request travels on its own connection, because the one running the
+A cancel request uses a separate connection, because the one running the
 query is busy:
 
 ```gossamer
@@ -429,14 +447,11 @@ spawn(cancel, reason: "cancel token")
 let outcome = db.query("SELECT pg_sleep(60)", #[])   // reports 57014
 ```
 
-Capture the token in a closure rather than passing it as a `spawn` argument:
-the compiled concurrency ABI moves no aggregate across that boundary.
-
 ## Errors
 
-A failed call reports `[SQLSTATE] message`, with the server's detail and hint
-appended when it sent them. The SQLSTATE is the part to branch on - it is
-stable across server versions and locales:
+A failed call reports `[SQLSTATE] message`, followed by the server's detail
+and hint when there are any. Branch on the SQLSTATE, which stays the same
+across server versions and languages:
 
 ```gossamer
 match db.execute(insert, params) {
@@ -447,9 +462,8 @@ match db.execute(insert, params) {
 }
 ```
 
-The SQLSTATE travels as a field on the error as well as in its text, and
-wrapping keeps that link, so a failure classified several layers above the
-call still reads the code the server sent:
+The SQLSTATE is also stored as a field on the error, and wrapping keeps it,
+so code several layers up can still check it:
 
 ```gossamer
 let wrapped = errors::wrap(e, "saving the person")
@@ -458,17 +472,19 @@ pgsql::sqlstate_of(wrapped)          // still "23505"
 ```
 
 `pgsql::sqlstate_of`, `unique_violation`, `foreign_key_violation`,
-`not_null_violation`, `retryable`, and `in_error_class` read a failure.
-`db.take_notices()` collects the notices the server reported out of band,
-each as a `dberror::DbError` carrying every field the protocol defines
-(severity, code, detail, hint, position, schema, table, column, constraint,
-and the server's own file, line, and routine).
+`not_null_violation`, `retryable`, and `in_error_class` classify an error.
+`db.take_notices()` returns the notices the server sent, each as a
+`dberror::DbError` with every field the protocol defines (severity, code,
+detail, hint, position, schema, table, column, constraint, and the server's
+file, line, and routine).
 
 ## Concurrency
 
-A connection is a request/response stream: two overlapping exchanges on one
-connection would interleave their messages, so every call takes `&mut`.
-Concurrent work takes a connection each.
+A connection runs one request at a time: two overlapping requests would mix
+their messages, so every call takes `&mut`. Give each concurrent task its own
+connection, or share connections through `std::database::sql` with
+`sql::pool_open("postgres", url, n)` or `driver::Pipelined`, which any
+goroutine can use.
 
 ```gossamer
 cohort {
@@ -483,7 +499,7 @@ cohort {
 ```
 
 `pgsql::pool_open(url, max)` gives one goroutine a pool that reuses
-connections and caps how many exist.
+connections and limits how many are open.
 
 ```gossamer
 let mut pool = pgsql::pool_open(url, 8)?
@@ -499,39 +515,29 @@ let outcome = work(&mut db)
 pool.release(&mut db)
 ```
 
-A connection coming back is put back to what a freshly opened one is before
-it is lent again: an open transaction is rolled back, and `RESET ALL; CLOSE
-ALL; UNLISTEN *; DISCARD TEMP; DISCARD SEQUENCES` undoes the rest. A
-`SET search_path` or `SET statement_timeout` one borrower ran would otherwise
-decide what the next one's queries mean, and a temporary table or a LISTEN
-registration would still be there. It costs one round trip per release, and
-`set_reset_on_release(false)` turns it off for a pool whose borrowers all
-leave the session alone. `db.reset_session()` is the same call on a
-connection held directly.
+A returned connection is reset to the state of a new one before it is
+reused: an open transaction is rolled back, and `RESET ALL; CLOSE ALL;
+UNLISTEN *; DISCARD TEMP; DISCARD SEQUENCES` clears the rest. Otherwise a
+`SET search_path` or `SET statement_timeout` from one user would change the
+next user's queries, and temporary tables and LISTEN registrations would
+remain. The reset costs one round trip per release;
+`set_reset_on_release(false)` turns it off when no user changes the session.
+`db.reset_session()` does the same on a connection you hold directly.
 
-The reset is `DISCARD ALL` less the `DEALLOCATE ALL` in it, so the
-prepared-statement cache survives being returned to the pool. Anything the
-connection string set at startup survives too, `statement_timeout` included,
-because those are the session's own defaults rather than a later `SET`.
+The reset is `DISCARD ALL` without its `DEALLOCATE ALL`, so the
+prepared-statement cache is kept. Settings from the connection string are kept
+too, `statement_timeout` included, because they are the session defaults.
 
-`set_max_lifetime` bounds how long a connection stays in the pool: without
-one, a pool pins its sessions to the server they first reached, so a
-failover, a rolling restart, or a changed address only reaches the pool as
-connections happen to fail. The age is checked when a connection would be
-lent and when one comes back, so a connection in use is never taken from its
-borrower. `db.age_ms()` reports it.
+`set_max_lifetime` limits how long a connection stays in the pool. Without it,
+connections stay on the server they first reached, so the pool only notices a
+failover, a rolling restart, or a changed address when connections fail. The
+age is checked when a connection is handed out and when it is returned, so a
+connection in use is never taken away. `db.age_ms()` reports a connection's
+age.
 
-A pool belongs to the goroutine that owns it: a connection is an aggregate
-with nested growable storage, which the compiled concurrency ABI has no
-ownership descriptor for, so it can neither
-be captured by a spawned goroutine nor sent through a channel. The compiler
-says so - capturing a pool in a `spawn` is a check-time error, and
-`sync::Shared` guards a single word rather than an aggregate - so this is a
-diagnostic rather than something that reaches a running program.
-
-For work spread across goroutines, a limiter caps how many connections exist
-at once while each goroutine opens and owns its own. What crosses the
-goroutine boundary is a permit, which a channel carries safely:
+A pool belongs to one goroutine. To limit connections across goroutines while
+each goroutine opens its own, use a limiter. Goroutines share only permits,
+which pass safely over a channel:
 
 ```gossamer
 let limiter = pgsql::limit_open(url, 8)?
@@ -549,30 +555,27 @@ fn work(limiter: pgsql::pool::Limiter, shard: i64) -> Result<(), errors::Error> 
 }
 ```
 
-`acquire` waits rather than reporting, because a limiter has other goroutines
-to wait for; a connection that fails to open gives its permit back, so a
-server refusing connections does not drain the limiter.
+`acquire` waits for a permit instead of failing. If a connection fails to
+open, its permit is returned, so a server that refuses connections does not
+use up the limiter.
 
-A limiter bounds how many connections exist; it does not reuse them. Until a
-connection can cross a goroutine boundary, a request handler that runs in its
-own goroutine pays a handshake per request, and the limiter is what keeps
-that from opening more connections than the server allows.
+A limiter limits how many connections exist but does not reuse them, so a
+request handler in its own goroutine connects once per request. To reuse
+connections across goroutines, use `sql::pool_open`.
 
 ## Examples
 
-Six programs under `examples/`, each depending on the driver by path so it
-exercises the working copy. Every one owns its tables and drops them, and
-every one runs in CI: an example that does not run is documentation that has
-stopped being true.
+Six programs in `examples/`. Each depends on the driver by path, so it tests
+the working copy, creates and drops its own tables, and runs in CI.
 
 | Example | What it is about |
 |---|---|
-| `crud` | The main surface: connect, insert with parameters, read with typed accessors, map a row onto a struct, bulk load, roll back. |
-| `concurrent` | The two concurrency shapes. A `Limiter` for work across goroutines, each owning its own connection; a `Pool` for one goroutine that stops paying the handshake. It counts its own sessions on the server to show the cap holding. |
-| `streaming` | A quarter of a million rows read three ways - a row stream, a portal in batches, and COPY out by line - none of which ever holds the whole result. |
-| `notify` | A work queue on LISTEN / NOTIFY: a worker that sleeps on the channel rather than polling, and reads the table when it wakes, because a notification is a wake-up rather than a delivery. |
-| `service` | A JSON HTTP API. Handlers run in their own goroutines, so what they capture is a limiter rather than a pool, and the SQLSTATE is what decides the status code. |
-| `resilience` | The failures a correct program still meets: a serialization conflict retried, a constraint violation classified, a savepoint containing a step that was allowed to fail, and a migration under a cached statement. |
+| `crud` | The basics: connect, insert with parameters, read typed columns, read a row into a struct, bulk load, roll back. |
+| `concurrent` | Both concurrency patterns: a `Limiter` for work across goroutines, each with its own connection, and a `Pool` that reuses connections in one goroutine. It counts its sessions on the server to show the limit holding. |
+| `streaming` | 250,000 rows read three ways (a row stream, a portal in batches, and COPY by line) without holding the whole result. |
+| `notify` | A work queue on LISTEN / NOTIFY: a worker waits on the channel instead of polling, then reads the table, since a notification only signals that work exists. |
+| `service` | A JSON HTTP API. Each handler runs in its own goroutine and uses a limiter, and the SQLSTATE decides the status code. |
+| `resilience` | Failures a correct program still has to handle: a retried serialization conflict, a classified constraint violation, a savepoint around a step that may fail, and a migration under a cached statement. |
 
 Run one:
 
@@ -581,14 +584,14 @@ cd examples/streaming
 GOS_PGSQL_URL='host=/var/run/postgresql dbname=gos_pgsql_test' gos run .
 ```
 
-Or all of them, which is what CI does:
+Or all of them, as CI does:
 
 ```
 GOS_PGSQL_URL='host=/var/run/postgresql dbname=gos_pgsql_test' examples/run-all.sh
 ```
 
-`examples/service` serves forever unless it is asked to check itself, which
-binds a port, drives every route against itself, and shuts down:
+`examples/service` serves until stopped. With `--selftest` it binds a port,
+calls every route, and exits:
 
 ```
 cd examples/service
@@ -596,194 +599,96 @@ GOS_PGSQL_URL='...' gos run .              # serves on 8080
 GOS_PGSQL_URL='...' gos run . --selftest   # checks every route and exits
 ```
 
-Each example's `project.toml` points at the working copy. To depend on the
-published repository instead, swap the path for the git URL the comment above
-it names.
+Each example's `project.toml` uses the working copy. To use the published
+package instead, replace the path with the git URL in the comment above it.
 
 ## Tests
 
-Unit tests live beside the code they cover and need no server. They cover the
-codec in both wire formats, the calendar arithmetic under the typed temporal
-values, connection-string parsing, error classification, and the JSON
-rendering:
+Unit tests sit beside the code and need no server. They cover the codec in
+both wire formats, the date and time arithmetic, connection-string parsing,
+error classification, and JSON rendering:
 
 ```
 gos test src
 ```
 
-The integration suite is a project under `tests/integration` that depends on
-the driver by path, so it exercises the working copy, and it talks to a real
-server:
+The integration suite in `tests/integration` depends on the driver by path, so
+it tests the working copy, and it needs a real server:
 
 ```
 cd tests/integration
 GOS_PGSQL_TEST_URL='host=/var/run/postgresql dbname=gos_pgsql_test' gos test .
 ```
 
-`gos test .` at the repository root runs both suites together. Each test owns
-its own tables and drops them, so a run leaves nothing behind.
+`gos test .` at the repository root runs both suites. Each test creates and
+drops its own tables, so a run leaves nothing behind.
 
-Set `GOS_PGSQL_TCP_URL` as well to reach a server over TCP. Some tests need
-one and skip without it: SCRAM-SHA-256, channel binding, and `socket_timeout`,
-which is a read deadline only a TCP socket carries.
+Set `GOS_PGSQL_TCP_URL` too to test over TCP. Some tests need it and are
+skipped without it: SCRAM-SHA-256, channel binding, and `socket_timeout`,
+since only a TCP socket has a read deadline.
 
-Two of the suite's tests are worth naming, because they check a property
-rather than a spelling. One reads every value in both wire formats and
-compares the two readings against each other, so a codec that decodes a type
-one way in text and another in binary fails rather than waiting for a caller
-to switch formats. The other reads every column by index and by name and
-compares those, so the index-addressed half of `Row` is checked against the
-named half rather than against expectations written in the test.
+Two tests check consistency instead of fixed expected values. One reads every
+value in both wire formats and compares the results, so text and binary
+decoding cannot disagree. The other reads every column by index and by name
+and compares them.
 
-`gos test` runs on the bytecode VM by design, so tier agreement is not
-something either suite can establish. `tests/parity` is one program that
-walks the codec in both wire formats, the calendar arithmetic behind it,
-streamed COPY, the statement cache, the JSON rendering, and a run of
-statements each with SQL text the session has not seen; it prints a
-transcript with no clock, PID, or server version in it. Its runner builds and
-runs that program on all three tiers and compares the transcripts byte for
-byte:
+`gos test` runs on the bytecode VM, so it cannot check that the compiled tiers
+agree. `tests/parity` is a program that exercises the codec in both wire
+formats, date arithmetic, streamed COPY, the statement cache, JSON rendering,
+and many statements with new SQL text, and prints output with no clock, PID,
+or server version in it. Its runner builds and runs it on all three tiers and
+compares the output byte for byte:
 
 ```
 GOS_PGSQL_TEST_URL='host=/var/run/postgresql dbname=gos_pgsql_test' \
     tests/parity/run.sh
 ```
 
-It currently reports a disagreement, which is a toolchain defect rather than
-a driver one - see [the toolchain section](#known-defect-preparing-statements-on-a-compiled-tier).
-
 ### What CI runs
 
-- `gos fmt --check`, `gos check`, and `gos lint` over the driver, and a
-  `gos check` over every example.
-- The unit and integration suites against PostgreSQL 14, 15, 16, and 17. The
-  protocol is stable across them but the type catalogue is not, so a codec
-  change that assumed a newer server shows up here.
-- Every example, run rather than only compiled, against each of those.
-- Every example built with `gos build --release`, which is what a deployment
-  ships.
+- `gos fmt --check`, `gos check`, and `gos lint` on the driver, and
+  `gos check` on every example.
+- The unit and integration suites against PostgreSQL 15, 16, 17, 18, and 19.
+  The protocol is the same across them but the built-in types are not, so a
+  codec change that needs a newer server fails here.
+- Every example, run against each of those versions.
+- Every example built with `gos build --release`, as a deployment would.
 - The tier-parity program on all three tiers.
-- The whole of the above a second time over a Unix socket rather than TCP,
-  which is a different socket family, skips the TLS upgrade, and carries no
-  read deadline.
+- All of the above again over a Unix socket, which skips TLS and has no read
+  deadline.
 
 ## What the driver does not do
 
 - **GSSAPI and SSPI** authentication are reported as unsupported.
-- **A channel binding other than `tls-server-end-point`.** `tls-exporter`
-  needs a TLS keying-material exporter, which `std::net` does not expose; a
-  certificate signed with a digest other than SHA-256 is bound with SHA-256
-  rather than its own, which is what PostgreSQL itself does.
-- **A pool or a connection shared between goroutines**, and so no connection
-  reuse for a handler that runs in its own goroutine. A connection is an
-  aggregate with nested growable storage, which the compiled concurrency ABI
-  has no ownership descriptor for: it cannot be captured by a `spawn`, sent
-  through a channel, or guarded by `sync::Shared`, which holds one word. Each
-  of those is a check-time error rather than a surprise at run time.
-  `pgsql::limit_open` bounds how many connections exist across goroutines,
-  which is the part that can be solved here - see
-  [Concurrency](#concurrency).
-- **A derived row-to-struct mapping.** `typeInfo::<T>()` reflects only in the
-  entry file of the program that names `T`, so the decode lives in your
-  program rather than here - see [Rows as JSON](#rows-as-json).
-- **A client certificate** (`sslcert` / `sslkey`). The TLS upgrade
-  `std::net` exposes presents no certificate of its own.
+- **Channel binding other than `tls-server-end-point`.** `tls-exporter` needs
+  a TLS key exporter, which `std::net` does not offer. A certificate signed
+  with a digest other than SHA-256 is still bound with SHA-256, as PostgreSQL
+  does.
+- **Sharing a `pgsql::connect` connection or `pgsql::pool_open` pool between
+  goroutines.** Use `pgsql::limit_open` to limit connections across
+  goroutines, or share connections through `std::database::sql` with
+  `sql::pool_open("postgres", url, n)`. See [Concurrency](#concurrency).
+- **Built-in row-to-struct mapping.** Decode `pgsql::row_json(row)` with
+  `json::decode::<T>`; see [Rows as JSON](#rows-as-json).
+- **Client certificates** (`sslcert` / `sslkey`). The TLS support in
+  `std::net` cannot present a client certificate.
 - **`~/.pgpass` and `PGPASSFILE`.** libpq refuses a password file that other
-  users can read, and `fs::Metadata` reports no permission mode, so the file
-  could be read but that refusal could not be honoured. Reading a secret
-  libpq would have declined is not a convenience worth having; pass the
-  password, or set `PGPASSWORD`.
-- **A chain-only `verify-ca`.** libpq's `verify-ca` checks the chain and not
-  the host name, and `verify-full` checks both. The TLS upgrade here verifies
-  the host name whenever it verifies the chain, so `verify-ca` behaves as
-  `verify-full`. It refuses connections libpq would accept - a certificate
-  whose name does not match the host - rather than accepting any libpq would
-  refuse.
-
-## What the driver does not do
-
-- **GSSAPI and SSPI** authentication are reported as unsupported.
-- **A channel binding other than `tls-server-end-point`.** `tls-exporter`
-  needs a TLS keying-material exporter, which `std::net` does not expose; a
-  certificate signed with a digest other than SHA-256 is bound with SHA-256
-  rather than its own, which is what PostgreSQL itself does.
-- **A pool or a connection shared between goroutines**, and so no connection
-  reuse for a handler that runs in its own goroutine. A connection is an
-  aggregate with nested growable storage, which the compiled concurrency ABI
-  has no ownership descriptor for: it cannot be captured by a `spawn`, sent
-  through a channel, or guarded by `sync::Shared`, which holds one word. Each
-  of those is a check-time error rather than a surprise at run time.
-  `pgsql::limit_open` bounds how many connections exist across goroutines,
-  which is the part that can be solved here - see
-  [Concurrency](#concurrency).
-- **A derived row-to-struct mapping.** `typeInfo::<T>()` reflects only in the
-  entry file of the program that names `T`, so the decode lives in your
-  program rather than here - see [Rows as JSON](#rows-as-json).
-- **A client certificate** (`sslcert` / `sslkey`). The TLS upgrade
-  `std::net` exposes presents no certificate of its own.
-- **`~/.pgpass` and `PGPASSFILE`.** libpq refuses a password file that other
-  users can read, and `fs::Metadata` reports no permission mode, so the file
-  could be read but that refusal could not be honoured. Reading a secret
-  libpq would have declined is not a convenience worth having; pass the
-  password, or set `PGPASSWORD`.
-- **A chain-only `verify-ca`.** libpq's `verify-ca` checks the chain and not
-  the host name, and `verify-full` checks both. The TLS upgrade here verifies
-  the host name whenever it verifies the chain, so `verify-ca` behaves as
-  `verify-full`. It refuses connections libpq would accept - a certificate
-  whose name does not match the host - rather than accepting any libpq would
-  refuse.
+  users can read, and `fs::Metadata` does not report file permissions, so the
+  driver could not apply the same check. Pass the password, or set
+  `PGPASSWORD`.
+- **`verify-ca` without a host-name check.** In libpq, `verify-ca` checks the
+  certificate chain but not the host name. Here the host name is always checked
+  along with the chain, so `verify-ca` works like `verify-full`. It may refuse
+  a connection libpq would accept (a certificate whose name does not match the
+  host), never the reverse.
 
 ## Toolchain
 
-The driver needs Gossamer v0.80.0 or newer: v0.56 removed the shared reference
-from the language, v0.75 requires a `cohort { }` around every `spawn` and an
-operator at the end of a continued line, and v0.80 renamed `json::valid` to
-`json::is_valid`; the driver is written in the spelling each replaced.
+The package needs Gossamer 0.93.0 or newer. It implements the `sql::Driver`
+trait from Gossamer 0.88, and the pipelined driver keeps spare connections in
+`sync::Pool`, new in 0.93.0.
 
 `tests/parity/run.sh` runs one program on the bytecode VM (`gos run`,
-`gos test`), the Cranelift JIT (`gos build`), and LLVM AOT (`gos build
---release`) and compares the transcripts byte for byte, on every CI run. The
-three tiers agree.
-
-### The three defects this driver found
-
-All three are in the toolchain's reference counting, all three hit only the
-compiled tiers, and the first two are fixed in v0.55.3. They are recorded here
-because the shapes that found them are now part of `tests/parity`, and because
-a project pinned to an older toolchain still meets them.
-
-**A map insert freed the caller's copy of the key.** A consuming insert copies
-the key's bytes and gives up the one reference the call handed it, but it was
-clamping the count to one and then releasing - so `m.insert(k.clone(), v)`
-freed `k` while the caller still held it. The next allocation of the same size
-took the block, and `k` silently became some later string. The driver keys its
-prepared-statement cache by SQL text, so a compiled program failed roughly a
-third of the statements it prepared, reporting `42601 syntax error at or near
-"gos_pgsql_sNN"` or `22021 invalid byte sequence` as the connection
-desynchronized.
-
-**A struct stored in a container kept no share of its heap fields.** The
-compiled tiers count a struct's `String` and `Vec` fields per binding rather
-than through the aggregate, and a consuming container call retained only a
-scalar or `Vec` argument, so a struct argument left the entry with no share of
-any field. The map that owns its values also took no share of the value word
-itself, though reading one back hands a share out. The driver's cached
-`Statement` carries a `String`, so evicting one after enough other allocation
-read freed memory and faulted.
-
-**A cloned argument freed the caller's binding again in v0.56.** The first
-defect's shape returns under v0.56.0: `map.insert(key.clone(), value)` on a
-`String` reaching the frame through several by-value calls gives up a share
-the callee never took, and the caller's binding becomes whatever the next
-allocation of that size wrote - the same `42601 syntax error at or near
-"gos_pgsql_sNN"` the first defect reported. The driver no longer writes the
-shape: v0.56 passes a value without copying it, so the `.clone()` a `&String`
-parameter needed in v0.55 is redundant, and every one of them is gone. A
-project still carrying v0.55-era clones meets this on v0.56.
-
-The bytecode VM was unaffected by all three, which is why `gos test` stayed
-green throughout and only a tier comparison found them. `tests/parity` now runs 400
-statements with distinct SQL and prints how many failed, which is zero, and
-reads and evicts the statement cache after a bulk load and prints what it
-summed and held. Any of them returns as a differing transcript rather than as
-an intermittent failure in a deployed program.
+`gos test`), the Cranelift JIT (`gos build`), and LLVM (`gos build
+--release`) and compares the output byte for byte on every CI run. The three
+tiers agree.

@@ -1,0 +1,498 @@
+use {std::database::sql, std::errors, std::sync::{AtomicI64, Mutex, MutexCell}, std::sync, crate::{client, conn, pipeline, value}}
+
+// pgsql-gos as a `std::database::sql` driver, registered under the name
+// "postgres".
+//
+//     pgsql::driver::register()
+//     let mut db = sql::open("postgres", "host=/var/run/postgresql dbname=app")?
+//
+// A connection is one PostgreSQL session. Its statements and result sets
+// reach the driver without the connection, so each carries the session, and
+// the session's calls take turns: a socket answers one request at a time. A
+// query's rows are read off the wire before it answers, so a result set holds
+// no turn while the caller walks it. Placeholders are PostgreSQL's own (`$1`),
+// and no statement answers a last insert id: `INSERT .. RETURNING id` is how a
+// PostgreSQL program learns one.
+
+/// The name the driver registers under, which `sql::open` takes.
+pub const NAME: String = "postgres"
+
+/// Registers the driver with `std::database::sql` under [`NAME`].
+pub fn register() {
+    sql::register_native(NAME, Driver {})
+}
+
+/// The PostgreSQL driver; [`register`] hands it to `std::database::sql`.
+pub struct Driver {}
+
+/// One PostgreSQL session, shared by a connection and every statement on it.
+pub struct Session {
+    client: client::Client
+    turn: Mutex
+    tx: Option<client::Transaction>
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {}
+}
+
+/// A connection: one session.
+pub struct Conn {
+    session: Session
+}
+
+/// A statement: its text, run on its connection's session.
+pub struct Stmt {
+    session: Session
+    sql: String
+}
+
+/// The rows a query answered, read out one at a time.
+pub struct Rows {
+    cols: Vec<String>
+    /// Every row's values, one row after another, each `cols.len()` long.
+    vals: Vec<sql::Value>
+    /// The next row to answer.
+    at: i64
+}
+
+impl sql::Driver for Driver {
+    type Conn = Conn
+    type Stmt = Stmt
+    type Rows = Rows
+
+    fn open(&self, url: String) -> Result<Conn, errors::Error> {
+        let c = client::connect(url)?
+        Ok(Conn { session: Session { client: c, turn: Mutex::new(), tx: None } })
+    }
+
+    fn close(&self, conn: Conn) -> Result<(), errors::Error> {
+        let mut s = conn.session
+        s.turn.lock()
+        defer s.turn.unlock()
+        s.client.close()
+        Ok(())
+    }
+
+    fn prepare(&self, conn: &mut Conn, sql: String) -> Result<Stmt, errors::Error> {
+        Ok(Stmt { session: conn.session, sql })
+    }
+
+    fn execute(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        stmt.session.turn.lock()
+        defer stmt.session.turn.unlock()
+        let n = stmt.session.client.execute(stmt.sql, params_of(params))?
+        Ok(sql::ExecResult { rows_affected: n })
+    }
+
+    fn query(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<Rows, errors::Error> {
+        stmt.session.turn.lock()
+        defer stmt.session.turn.unlock()
+        let mut stream = stmt.session.client.query_raw(stmt.sql, params_of(params))?
+        let cols = stream.columns.map(|c| c.name)
+        let mut vals: Vec<sql::Value> = #[]
+        while let Some(row) = stmt.session.client.next_row(&mut stream)? {
+            for v in row.values { vals.push(value_of(v)) }
+        }
+        Ok(Rows { cols, vals, at: 0 })
+    }
+
+    fn columns(&self, rows: Rows) -> Vec<String> { rows.cols }
+
+    fn next_row(&self, rows: &mut Rows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        let width = rows.cols.len()
+        if width == 0 || (rows.at + 1) * width > rows.vals.len() { return Ok(None) }
+        rows.at += 1
+        let start = (rows.at - 1) * width
+        Ok(Some(rows.vals[start..start + width]))
+    }
+
+    fn ping(&self, conn: &mut Conn) -> Result<(), errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        conn.session.client.ping()
+    }
+
+    fn begin(&self, conn: &mut Conn, iso: sql::IsolationLevel) -> Result<(), errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        if conn.session.tx.is_some() {
+            return Err(errors::new("a transaction is already open on this connection"))
+        }
+        let level = match iso {
+            sql::IsolationLevel::Default => client::Isolation::Default
+            sql::IsolationLevel::ReadUncommitted => client::Isolation::ReadUncommitted
+            sql::IsolationLevel::ReadCommitted => client::Isolation::ReadCommitted
+            sql::IsolationLevel::RepeatableRead => client::Isolation::RepeatableRead
+            sql::IsolationLevel::Serializable => client::Isolation::Serializable
+        }
+        let mut options = client::TxOptions::defaults()
+        options.isolation = level
+        conn.session.tx = Some(conn.session.client.begin_with(options)?)
+        Ok(())
+    }
+
+    fn commit(&self, conn: &mut Conn) -> Result<(), errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        let Some(mut tx) = conn.session.tx else {
+            return Err(errors::new("no transaction is open on this connection"))
+        }
+        conn.session.tx = None
+        conn.session.client.commit(&mut tx)
+    }
+
+    fn rollback(&self, conn: &mut Conn) -> Result<(), errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        let Some(mut tx) = conn.session.tx else {
+            return Err(errors::new("no transaction is open on this connection"))
+        }
+        conn.session.tx = None
+        conn.session.client.rollback(&mut tx)
+    }
+
+    fn copy_in(&self, conn: &mut Conn, sql: String, data: Vec<u8>) -> Result<i64, errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        conn.session.client.copy_in(sql, data)
+    }
+
+    fn copy_out(&self, conn: &mut Conn, sql: String) -> Result<Vec<u8>, errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        conn.session.client.copy_out(sql)
+    }
+
+    fn listen(&self, conn: &mut Conn, channel: String) -> Result<(), errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        conn.session.client.listen(channel)
+    }
+
+    fn unlisten(&self, conn: &mut Conn, channel: String) -> Result<(), errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        conn.session.client.unlisten(channel)
+    }
+
+    fn poll_notification(&self, conn: &mut Conn, timeout_ms: i64) -> Result<Option<sql::Notification>, errors::Error> {
+        conn.session.turn.lock()
+        defer conn.session.turn.unlock()
+        match conn.session.client.poll_notification(timeout_ms)? {
+            Some(n) => Ok(Some(sql::Notification { channel: n.channel, payload: n.payload, process_id: n.pid }))
+            None => Ok(None)
+        }
+    }
+}
+
+/// The PostgreSQL driver whose connections share a few sessions per server,
+/// pipelined: the statements many goroutines run at once go out together, a
+/// batch per round trip, and each is its own implicit transaction. A
+/// connection that opens a transaction, copies, or listens holds a session
+/// of its own for that, taken from the server's spare sessions and given
+/// back when it ends. Its connections cost nothing to open, so a pool of
+/// them needs no bound: `sessions` bounds what the server sees.
+pub struct Pipelined {
+    /// How many shared sessions the driver keeps per server.
+    pub sessions: i64
+}
+
+/// The sessions the pipelined driver keeps for one server, for as long as a
+/// connection to it is open.
+struct Hub {
+    shared: Vec<pipeline::Shared>
+    /// Sessions a transaction, a copy, or a listener used and gave back.
+    spare: sync::Pool<Conn>
+    next: AtomicI64
+    /// The connections open to the server. The hub's sessions close when
+    /// the last of them does, so a program that opens one server after
+    /// another (a schema per test, a database per tenant) keeps none it no
+    /// longer uses.
+    users: AtomicI64
+}
+
+static HUBS: MutexCell<Map<String, Hub>> = MutexCell::new({})
+
+/// What a pipelined connection shares with its statements: the shared
+/// session it runs on, its mailbox, and the session of its own it holds while
+/// a transaction is open or it listens.
+pub struct Link {
+    url: String
+    hub: Hub
+    shared: pipeline::Shared
+    mailbox: pipeline::Mailbox
+    own: Option<Conn> = None
+    in_tx: bool = false
+    listening: bool = false
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {}
+}
+
+/// A pipelined connection.
+pub struct PConn {
+    link: Link
+}
+
+/// A statement of a pipelined connection: its text, run on the shared
+/// session, or on the connection's own while a transaction is open.
+pub struct PStmt {
+    link: Link
+    sql: String
+}
+
+// The hub for `url`, made with `sessions` shared sessions the first time,
+// counting one more connection to it.
+fn hub_for(url: String, sessions: i64) -> Result<Hub, errors::Error> {
+    let mut found: Result<Hub, errors::Error> = Err(errors::new(""))
+    HUBS.update(|mut hubs| {
+        match hubs.get(url) {
+            Some(h) => {
+                let _ = h.users.fetch_add(1)
+                found = Ok(h)
+            }
+            None => {
+                let mut shared: Vec<pipeline::Shared> = #[]
+                let mut failure: Option<errors::Error> = None
+                for _ in 0..sessions.max(1) {
+                    match pipeline::share(url) {
+                        Ok(s) => shared.push(s)
+                        Err(e) => {
+                            failure = Some(e)
+                            break
+                        }
+                    }
+                }
+                match failure {
+                    Some(e) => {
+                        for s in shared { s.close() }
+                        found = Err(e)
+                    }
+                    None => {
+                        let h = Hub { shared, spare: sync::Pool::new(), next: AtomicI64::new(0), users: AtomicI64::new(1) }
+                        hubs[url] = h
+                        found = Ok(h)
+                    }
+                }
+            }
+        }
+        hubs
+    })
+    found
+}
+
+// Counts one connection to `url` fewer, and closes the hub's sessions when
+// it was the last.
+fn leave_hub(url: String) {
+    let mut emptied: Option<Hub> = None
+    HUBS.update(|mut hubs| {
+        if let Some(h) = hubs.get(url) && h.users.fetch_sub(1) == 1 {
+            let _ = hubs.remove(url)
+            emptied = Some(h)
+        }
+        hubs
+    })
+    if let Some(h) = emptied {
+        for s in h.shared { s.close() }
+        while let Some(c) = h.spare.get() {
+            let _ = Driver {}.close(c)
+        }
+    }
+}
+
+// The session of its own the link holds, taken from the spare ones or
+// opened.
+fn own_session(link: &mut Link) -> Result<Conn, errors::Error> {
+    if let Some(c) = link.own { return Ok(c) }
+    let c = match link.hub.spare.get() {
+        Some(c) => c
+        None => Driver {}.open(link.url)?
+    }
+    link.own = Some(c)
+    Ok(c)
+}
+
+// Gives the link's own session back once nothing holds it: no open
+// transaction and no LISTEN.
+fn release_own(link: &mut Link) {
+    if link.in_tx || link.listening { return }
+    if let Some(c) = link.own {
+        link.hub.spare.put(c)
+        link.own = None
+    }
+}
+
+impl sql::Driver for Pipelined {
+    type Conn = PConn
+    type Stmt = PStmt
+    type Rows = Rows
+
+    fn open(&self, url: String) -> Result<PConn, errors::Error> {
+        let hub = hub_for(url, self.sessions)?
+        let at = hub.next.fetch_add(1)
+        let shared = hub.shared[at.rem_euclid(hub.shared.len())]
+        Ok(PConn { link: Link { url, hub, shared, mailbox: pipeline::mailbox() } })
+    }
+
+    fn close(&self, conn: PConn) -> Result<(), errors::Error> {
+        let mut link = conn.link
+        let mut outcome: Result<(), errors::Error> = Ok(())
+        if let Some(mut c) = link.own {
+            if link.in_tx {
+                let _ = Driver {}.rollback(&mut c)
+            }
+            link.own = None
+            if link.listening {
+                outcome = Driver {}.close(c)
+            } else {
+                link.hub.spare.put(c)
+            }
+        }
+        leave_hub(link.url)
+        outcome
+    }
+
+    fn prepare(&self, conn: &mut PConn, sql: String) -> Result<PStmt, errors::Error> {
+        Ok(PStmt { link: conn.link, sql })
+    }
+
+    fn execute(&self, stmt: &mut PStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        if stmt.link.in_tx {
+            let mut c = own_session(&mut stmt.link)?
+            let mut st = Driver {}.prepare(&mut c, stmt.sql)?
+            return Driver {}.execute(&mut st, params)
+        }
+        let answer = stmt.link.shared.run(stmt.sql, params_of(params), stmt.link.mailbox)?
+        Ok(sql::ExecResult { rows_affected: answer.count })
+    }
+
+    fn query(&self, stmt: &mut PStmt, params: Vec<sql::Value>) -> Result<Rows, errors::Error> {
+        if stmt.link.in_tx {
+            let mut c = own_session(&mut stmt.link)?
+            let mut st = Driver {}.prepare(&mut c, stmt.sql)?
+            return Driver {}.query(&mut st, params)
+        }
+        let answer = stmt.link.shared.run(stmt.sql, params_of(params), stmt.link.mailbox)?
+        Ok(rows_of(answer))
+    }
+
+    fn columns(&self, rows: Rows) -> Vec<String> { rows.cols }
+
+    fn next_row(&self, rows: &mut Rows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        Driver {}.next_row(rows)
+    }
+
+    fn ping(&self, conn: &mut PConn) -> Result<(), errors::Error> {
+        let _ = conn.link.shared.run("SELECT 1", #[], conn.link.mailbox)?
+        Ok(())
+    }
+
+    fn begin(&self, conn: &mut PConn, iso: sql::IsolationLevel) -> Result<(), errors::Error> {
+        if conn.link.in_tx {
+            return Err(errors::new("a transaction is already open on this connection"))
+        }
+        let mut c = own_session(&mut conn.link)?
+        Driver {}.begin(&mut c, iso)?
+        conn.link.in_tx = true
+        Ok(())
+    }
+
+    fn commit(&self, conn: &mut PConn) -> Result<(), errors::Error> {
+        if !conn.link.in_tx {
+            return Err(errors::new("no transaction is open on this connection"))
+        }
+        let mut c = own_session(&mut conn.link)?
+        conn.link.in_tx = false
+        let done = Driver {}.commit(&mut c)
+        release_own(&mut conn.link)
+        done
+    }
+
+    fn rollback(&self, conn: &mut PConn) -> Result<(), errors::Error> {
+        if !conn.link.in_tx {
+            return Err(errors::new("no transaction is open on this connection"))
+        }
+        let mut c = own_session(&mut conn.link)?
+        conn.link.in_tx = false
+        let done = Driver {}.rollback(&mut c)
+        release_own(&mut conn.link)
+        done
+    }
+
+    fn copy_in(&self, conn: &mut PConn, sql: String, data: Vec<u8>) -> Result<i64, errors::Error> {
+        let mut c = own_session(&mut conn.link)?
+        let done = Driver {}.copy_in(&mut c, sql, data)
+        release_own(&mut conn.link)
+        done
+    }
+
+    fn copy_out(&self, conn: &mut PConn, sql: String) -> Result<Vec<u8>, errors::Error> {
+        let mut c = own_session(&mut conn.link)?
+        let done = Driver {}.copy_out(&mut c, sql)
+        release_own(&mut conn.link)
+        done
+    }
+
+    fn listen(&self, conn: &mut PConn, channel: String) -> Result<(), errors::Error> {
+        let mut c = own_session(&mut conn.link)?
+        conn.link.listening = true
+        Driver {}.listen(&mut c, channel)
+    }
+
+    fn unlisten(&self, conn: &mut PConn, channel: String) -> Result<(), errors::Error> {
+        let mut c = own_session(&mut conn.link)?
+        Driver {}.unlisten(&mut c, channel)
+    }
+
+    fn poll_notification(&self, conn: &mut PConn, timeout_ms: i64) -> Result<Option<sql::Notification>, errors::Error> {
+        let mut c = own_session(&mut conn.link)?
+        Driver {}.poll_notification(&mut c, timeout_ms)
+    }
+}
+
+// A caller's bound value as the session sends it.
+// The parameters `params` as the client binds them.
+fn params_of(params: Vec<sql::Value>) -> Vec<value::Value> {
+    let mut out: Vec<value::Value> = Vec::with_capacity(params.len())
+    for p in params { out.push(param_of(p)) }
+    out
+}
+
+// The rows of `answer`, their columns named and their values as
+// `std::database::sql` carries them.
+fn rows_of(answer: conn::Answer) -> Rows {
+    let mut cols: Vec<String> = Vec::with_capacity(answer.columns.len())
+    for c in answer.columns { cols.push(c.name) }
+    let mut vals: Vec<sql::Value> = Vec::with_capacity(answer.values.len())
+    for v in answer.values { vals.push(value_of(v)) }
+    Rows { cols, vals, at: 0 }
+}
+
+fn param_of(v: sql::Value) -> value::Value {
+    match v {
+        sql::Value::Null => value::Value::Null
+        sql::Value::Bool(b) => value::Value::Bool(b)
+        sql::Value::Int(n) => value::Value::Int(n)
+        sql::Value::Float(f) => value::Value::Float(f)
+        sql::Value::Text(s) => value::Value::Text(s)
+        sql::Value::Blob(b) => value::Value::Bytes(b)
+    }
+}
+
+// A value the server sent, as `std::database::sql` carries it. A `numeric`
+// keeps its exact digits as text, and a time, date, interval, UUID, or JSON
+// document is its text: a timestamp in RFC 3339, every other in the form
+// PostgreSQL writes it.
+fn value_of(v: value::Value) -> sql::Value {
+    match v {
+        value::Value::Null => sql::Value::Null
+        value::Value::Bool(b) => sql::Value::Bool(b)
+        value::Value::Int(n) => sql::Value::Int(n)
+        value::Value::Float(f) => sql::Value::Float(f)
+        value::Value::Bytes(b) => sql::Value::Blob(b)
+        value::Value::Timestamp(ts) => sql::Value::Text(ts.to_rfc3339())
+        other => sql::Value::Text(other.render())
+    }
+}

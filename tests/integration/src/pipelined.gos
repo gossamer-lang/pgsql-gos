@@ -1,0 +1,125 @@
+// Many goroutines' statements sharing one session through the pipelined
+// driver, against a real server.
+use {std::database::sql, std::database::sql::Driver, std::{env, errors}, "github.com/gossamer-lang/pgsql-gos" as pgsql}
+
+fn pipelined_url() -> String {
+    env::var("GOS_PGSQL_TEST_URL").unwrap_or("host=/var/run/postgresql dbname=gos_pgsql_test")
+}
+
+fn select_n(d: pgsql::driver::Pipelined, n: i64) -> Result<i64, errors::Error> {
+    let mut c = d.open(pipelined_url())?
+    let mut st = d.prepare(&mut c, "SELECT $1::int8 * 2 AS twice")?
+    let mut rows = d.query(&mut st, #[sql::Value::Int(n)])?
+    let Some(row) = d.next_row(&mut rows)? else { return Err(errors::new("no row")) }
+    match row[0] {
+        sql::Value::Int(v) => Ok(v)
+        other => Err(errors::new(f"expected an integer, found {other:?}"))
+    }
+}
+
+#[test]
+fn many_goroutines_share_one_session_and_each_gets_its_own_answer() -> Result<(), errors::Error> {
+    let d = pgsql::driver::Pipelined { sessions: 1 }
+    let mut wrong = 0
+    cohort {
+        let mut hs = #[]
+        for g in 0..16 {
+            hs.push(spawn(|| {
+                let mut bad = 0
+                for i in 0..50 {
+                    let n = g * 1000 + i
+                    if select_n(d, n).unwrap_or(-1) != n * 2 { bad += 1 }
+                }
+                bad
+            }))
+        }
+        for h in hs { wrong += h.join().unwrap_or(1) }
+    }?
+    assert_eq(wrong, 0, "an answer reached the wrong caller")
+    Ok(())
+}
+
+#[test]
+fn a_failing_statement_leaves_the_rest_of_its_batch_alone() -> Result<(), errors::Error> {
+    let d = pgsql::driver::Pipelined { sessions: 1 }
+    let mut failed = 0
+    let mut fine = 0
+    cohort {
+        let mut hs = #[]
+        for g in 0..8 {
+            hs.push(spawn(|| {
+                let mut c = d.open(pipelined_url()).unwrap_or_else(|e| panic(f"{e}"))
+                let sql = if g % 2 == 0 { "SELECT 1/0" } else { "SELECT 1" }
+                let mut st = d.prepare(&mut c, sql).unwrap_or_else(|e| panic(f"{e}"))
+                d.query(&mut st, #[]).is_ok()
+            }))
+        }
+        for h in hs {
+            if h.join().unwrap_or(false) { fine += 1 } else { failed += 1 }
+        }
+    }?
+    assert_eq(failed, 4)
+    assert_eq(fine, 4)
+    Ok(())
+}
+
+#[test]
+fn a_transaction_runs_on_a_session_of_its_own() -> Result<(), errors::Error> {
+    let d = pgsql::driver::Pipelined { sessions: 1 }
+    let mut a = d.open(pipelined_url())?
+    let mut setup = d.prepare(&mut a, "CREATE TABLE IF NOT EXISTS pipelined_tx (v int8)")?
+    let _ = d.execute(&mut setup, #[])?
+    let mut clear = d.prepare(&mut a, "DELETE FROM pipelined_tx")?
+    let _ = d.execute(&mut clear, #[])?
+    d.begin(&mut a, sql::IsolationLevel::Default)?
+    let mut ins = d.prepare(&mut a, "INSERT INTO pipelined_tx VALUES (1)")?
+    let _ = d.execute(&mut ins, #[])?
+    // Another connection on the shared session does not see the open
+    // transaction's row.
+    let mut b = d.open(pipelined_url())?
+    let mut count = d.prepare(&mut b, "SELECT count(*) FROM pipelined_tx")?
+    let mut before = d.query(&mut count, #[])?
+    assert_eq(d.next_row(&mut before)?.map(|r| r[0]), Some(sql::Value::Int(0)))
+    d.rollback(&mut a)?
+    let mut after = d.query(&mut count, #[])?
+    assert_eq(d.next_row(&mut after)?.map(|r| r[0]), Some(sql::Value::Int(0)))
+    d.close(a)?
+    Ok(())
+}
+
+// How many sessions the server holds for the application `name`.
+fn sessions_named(name: String) -> Result<i64, errors::Error> {
+    let plain = pgsql::driver::Driver {}
+    let mut c = plain.open(pipelined_url())?
+    let mut st = plain.prepare(&mut c, "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1")?
+    let mut rows = plain.query(&mut st, #[sql::Value::Text(name)])?
+    let found = match plain.next_row(&mut rows)? {
+        Some(row) => match row[0] {
+            sql::Value::Int(v) => v
+            _ => -1
+        }
+        None => -1
+    }
+    plain.close(c)?
+    Ok(found)
+}
+
+#[test]
+fn the_sessions_close_with_the_last_connection() -> Result<(), errors::Error> {
+    let d = pgsql::driver::Pipelined { sessions: 2 }
+    let url = pipelined_url() + " application_name=pgsql_hub_close"
+    for _ in 0..3 {
+        let mut a = d.open(url)?
+        let mut b = d.open(url)?
+        let mut st = d.prepare(&mut a, "SELECT 1")?
+        let _ = d.query(&mut st, #[])?
+        d.begin(&mut b, sql::IsolationLevel::Default)?
+        assert_eq(sessions_named("pgsql_hub_close")?, 3, "two shared sessions and the transaction's own")
+        d.commit(&mut b)?
+        d.close(a)?
+        assert_eq(sessions_named("pgsql_hub_close")?, 3, "a connection is still open")
+        d.close(b)?
+        assert_eq(sessions_named("pgsql_hub_close")?, 0, "the last connection closed every session")
+    }
+    Ok(())
+}

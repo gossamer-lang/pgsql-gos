@@ -6,9 +6,7 @@
 // stream: two overlapping exchanges on one connection would interleave their
 // messages. Concurrency comes from more connections - see the pool.
 
-use std::errors
-
-use crate::{buf, config, conn, dberror, rowmap, value}
+use {std::errors, crate::{buf, config, conn, dberror, rowmap, value}}
 
 // How much COPY payload to gather before handing a chunk to the server.
 // Large enough that the per-message overhead disappears, small enough that
@@ -46,8 +44,8 @@ pub fn connect(url: String) -> Result<Client, errors::Error> {
 pub fn connect_with(cfg: config::Config) -> Result<Client, errors::Error> {
     let pg = conn::connect(cfg)?
     Ok(Client {
-        pg: pg
-        cache: Map::new()
+        pg
+        cache: {}
         recency: #[]
         capacity: DEFAULT_STATEMENT_CACHE_CAPACITY
         caching: true
@@ -169,7 +167,7 @@ impl Client {
                 let _ = self.pg.close_statement(statement)
             }
         }
-        self.cache = Map::new()
+        self.cache = {}
         self.recency = #[]
     }
 
@@ -181,7 +179,7 @@ impl Client {
 
     // Sends Terminate and closes the socket.
     pub fn close(&mut self) {
-        self.cache = Map::new()
+        self.cache = {}
         self.recency = #[]
         self.pg.close()
     }
@@ -241,6 +239,11 @@ impl Client {
     // Moves `sql` to the most-recently-used end, so eviction reaches the
     // statements a caller has stopped running.
     fn touch(&mut self, sql: String) {
+        // A statement run again straight after itself is already where it
+        // belongs, and the list is left unwritten.
+        if self.recency.last() == Some(sql) {
+            return
+        }
         if let Some(position) = self.recency.position(|held| held == sql) {
             let _ = self.recency.remove(position)
             self.recency.push(sql)
@@ -250,9 +253,9 @@ impl Client {
     // Drops least-recently-used statements until the cache fits, closing
     // each on the server so its plan is released there too.
     fn evict_to_capacity(&mut self) {
-        while self.cache.len() > max(self.capacity, 0) && !self.recency.is_empty() {
+        while self.cache.len() > self.capacity.max(0) && !self.recency.is_empty() {
             let Ok(sql) = self.recency.remove(0) else { break }
-            if let Some(statement) = Map::pop(&mut self.cache, sql) {
+            if let Some(statement) = (&mut self.cache).pop(sql) {
                 let _ = self.pg.close_statement(statement)
             }
         }
@@ -261,13 +264,63 @@ impl Client {
     // Forgets a cached statement without closing it on the server, for one
     // the server has already dropped or the caller is closing itself.
     fn forget(&mut self, sql: String) {
-        let _ = Map::pop(&mut self.cache, sql)
+        let _ = (&mut self.cache).pop(sql)
         if let Some(position) = self.recency.position(|held| held == sql) {
             let _ = self.recency.remove(position)
         }
     }
 
     // --- executing --------------------------------------------------
+
+    // Runs every statement of `sqls` with the parameter set of the same
+    // position in one round trip, as `PgConn::run_batch` does, preparing each
+    // text the cache does not hold first. A statement whose cached plan the
+    // server has dropped is prepared again and run once more on its own.
+    // An `Err` of the whole call means the connection failed.
+    pub fn run_batch(
+        &mut self
+        sqls: Vec<String>
+        params: Vec<Vec<value::Value>>
+    ) -> Result<Vec<Result<conn::Answer, errors::Error>>, errors::Error> {
+        let mut statements: Vec<conn::Statement> = #[]
+        let mut unprepared: Vec<Option<errors::Error>> = #[]
+        let mut run_params: Vec<Vec<value::Value>> = #[]
+        for i in 0..sqls.len() {
+            match self.statement_for(sqls[i]) {
+                Ok(statement) => {
+                    statements.push(statement)
+                    run_params.push(params[i])
+                    unprepared.push(None)
+                }
+                Err(e) => {
+                    if self.pg.is_closed() { return Err(e) }
+                    unprepared.push(Some(e))
+                }
+            }
+        }
+        let ran = self.pg.run_batch(statements, run_params, self.result_format)?
+        let mut answers: Vec<Result<conn::Answer, errors::Error>> = #[]
+        let mut next = 0
+        for i in 0..sqls.len() {
+            match unprepared[i] {
+                Some(e) => answers.push(Err(e))
+                None => {
+                    let answer = ran[next]
+                    next += 1
+                    match answer {
+                        Err(e) if self.can_reprepare(e) => {
+                            self.forget(sqls[i])
+                            let fresh = self.statement_for(sqls[i])?
+                            let again = self.pg.run_batch(#[fresh], #[params[i]], self.result_format)?
+                            answers.push(again[0])
+                        }
+                        other => answers.push(other)
+                    }
+                }
+            }
+        }
+        Ok(answers)
+    }
 
     // Runs `sql` with `params` for its effect, answering the rows affected.
     pub fn execute(

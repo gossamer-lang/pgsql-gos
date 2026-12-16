@@ -19,10 +19,7 @@
 // It bounds connections rather than reusing them - reuse across goroutines
 // waits on the ABI.
 
-use std::sync::channel_unbounded
-use std::errors
-
-use crate::{client, config}
+use {std::sync::channel_unbounded, std::errors, crate::{client, config}}
 
 // A set of connections to one database, reused across units of work.
 pub struct Pool {
@@ -55,10 +52,10 @@ pub fn open_with(cfg: config::Config, max_size: i64) -> Result<Pool, errors::Err
         return Err(errors::newf("pool size must be at least 1, got {}", max_size))
     }
     Ok(Pool {
-        cfg: cfg
+        cfg
         idle: #[]
         live: 0
-        max_size: max_size
+        max_size
         test_on_acquire: false
         reset_on_release: true
         max_lifetime_ms: 0
@@ -110,7 +107,7 @@ impl Pool {
     // The age is checked when a connection would be lent and when one comes
     // back, so a connection in use is never taken from its borrower.
     pub fn set_max_lifetime(&mut self, lifetime_ms: i64) {
-        self.max_lifetime_ms = max(lifetime_ms, 0)
+        self.max_lifetime_ms = lifetime_ms.max(0)
     }
 
     // True when `pooled` has been open longer than the pool keeps one.
@@ -121,7 +118,7 @@ impl Pool {
     // Opens connections until `count` are idle, so the first callers do not
     // pay for the handshake.
     pub fn warm(&mut self, count: i64) -> Result<(), errors::Error> {
-        let target = min(count, self.max_size)
+        let target = count.min(self.max_size)
         while self.idle.len() < target && self.live < self.max_size {
             let opened = client::connect_with(self.cfg)?
             self.live += 1
@@ -265,10 +262,10 @@ pub fn limit(url: String, max_size: i64) -> Result<Limiter, errors::Error> {
         permits.send(1)
     }
     Ok(Limiter {
-        url: url
-        permits: permits
-        leases: leases
-        max_size: max_size
+        url
+        permits
+        leases
+        max_size
     })
 }
 

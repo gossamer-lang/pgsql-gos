@@ -10,9 +10,7 @@
 //
 //     GOS_PGSQL_URL='host=/var/run/postgresql dbname=gos_pgsql_test' gos run .
 
-use std::sync::channel_unbounded
-use std::{env, errors, time}
-use pgsql_gos as pgsql
+use {std::sync::channel_unbounded, std::{env, errors, time}, pgsql_gos as pgsql}
 
 const SHARDS: i64 = 12
 const MAX_CONNECTIONS: i64 = 4
@@ -71,7 +69,7 @@ fn across_goroutines(url: String) -> Result<i64, errors::Error> {
     }
     let mut peak = 0
     while let Some(live) = observed.recv() {
-        peak = max(peak, live)
+        peak = peak.max(live)
     }
     println("  total={} in {} ms", total, time::now_ms() - started)
     println("  most connections this program held at once: {}", peak)

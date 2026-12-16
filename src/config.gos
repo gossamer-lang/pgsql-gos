@@ -7,9 +7,7 @@
 // are supported: they are tried in order, and `target_session_attrs`
 // decides whether a connected server is acceptable.
 
-use std::{env, errors}
-
-use crate::buf
+use {std::{env, errors}, crate::buf}
 
 // Whether and how strictly TLS is negotiated.
 pub enum SslMode {
@@ -129,7 +127,7 @@ impl Config {
             socket_timeout_ms: 0
             statement_timeout_ms: 0
             options: None
-            runtime_params: Map::new()
+            runtime_params: {}
         }
     }
 
@@ -211,7 +209,7 @@ pub fn from_params(kv: &mut Map<String, String>) -> Result<Config, errors::Error
         // libpq's connect_timeout is in seconds, and a value below 2 is
         // raised to 2 to avoid a timeout so short it cannot succeed.
         let secs = parse_int(timeout_spec, "connect_timeout")?
-        cfg.connect_timeout_ms = if secs <= 0 { 0 } else { max(secs, 2) * 1_000 }
+        cfg.connect_timeout_ms = if secs <= 0 { 0 } else { secs.max(2) * 1_000 }
     }
     // Driver-specific, and in seconds so it reads like `connect_timeout`
     // beside it. libpq reaches the same end with `tcp_user_timeout` and the
@@ -222,7 +220,7 @@ pub fn from_params(kv: &mut Map<String, String>) -> Result<Config, errors::Error
         cfg.socket_timeout_ms = if secs <= 0 { 0 } else { secs * 1_000 }
     }
     if let Some(v) = take_param(kv, "statement_timeout") {
-        cfg.statement_timeout_ms = max(parse_int(v, "statement_timeout")?, 0)
+        cfg.statement_timeout_ms = (parse_int(v, "statement_timeout")?).max(0)
     }
 
     // Whatever is left is a session setting the startup message carries.
@@ -294,67 +292,68 @@ pub fn parse_target_session_attrs(text: String) -> Result<TargetSessionAttrs, er
 // Splits a libpq `key=value` keyword string, honoring single-quoted values
 // with backslash escapes.
 pub fn parse_keywords(text: String) -> Result<Map<String, String>, errors::Error> {
-    let mut out: Map<String, String> = Map::new()
-    let n = text.byte_len()
+    let mut out: Map<String, String> = {}
+    let raw = text.bytes()
+    let n = raw.len()
     let mut i = 0
     while i < n {
-        while i < n && is_space(text.byte_at(i)) {
+        while i < n && is_space(raw[i]) {
             i += 1
         }
         if i >= n {
             break
         }
         let key_start = i
-        while i < n && text.byte_at(i) != 61 && !is_space(text.byte_at(i)) {
+        while i < n && raw[i] != 61 && !is_space(raw[i]) {
             i += 1
         }
         let key = text.substring(key_start, i)
-        while i < n && is_space(text.byte_at(i)) {
+        while i < n && is_space(raw[i]) {
             i += 1
         }
-        if i >= n || text.byte_at(i) != 61 {
+        if i >= n || raw[i] != 61 {
             return Err(errors::newf("connection string: missing `=` after `{}`", key))
         }
         i += 1
-        while i < n && is_space(text.byte_at(i)) {
+        while i < n && is_space(raw[i]) {
             i += 1
         }
-        let value, next = read_keyword_value(text, i)?
+        let value, next = read_keyword_value(raw, i)?
         out.insert(key, value)
         i = next
     }
     Ok(out)
 }
 
-fn read_keyword_value(text: String, start: i64) -> Result<(String, i64), errors::Error> {
-    let n = text.byte_len()
+fn read_keyword_value(raw: Vec<u8>, start: i64) -> Result<(String, i64), errors::Error> {
+    let n = raw.len()
     let mut bytes: Vec<u8> = #[]
     let mut i = start
-    if i < n && text.byte_at(i) == 39 {
+    if i < n && raw[i] == 39 {
         i += 1
         while i < n {
-            let c = text.byte_at(i)
+            let c = raw[i]
             if c == 92 && i + 1 < n {
-                bytes.push(text.byte_at(i + 1) as u8)
+                bytes.push(raw[i + 1])
                 i += 2
                 continue
             }
             if c == 39 {
                 return Ok((buf::utf8_lossy(bytes), i + 1))
             }
-            bytes.push(c as u8)
+            bytes.push(c)
             i += 1
         }
         return Err(errors::new("connection string: unterminated quoted value"))
     }
-    while i < n && !is_space(text.byte_at(i)) {
-        let c = text.byte_at(i)
+    while i < n && !is_space(raw[i]) {
+        let c = raw[i]
         if c == 92 && i + 1 < n {
-            bytes.push(text.byte_at(i + 1) as u8)
+            bytes.push(raw[i + 1])
             i += 2
             continue
         }
-        bytes.push(c as u8)
+        bytes.push(c)
         i += 1
     }
     Ok((buf::utf8_lossy(bytes), i))
@@ -367,7 +366,7 @@ pub fn parse_uri(text: String) -> Result<Map<String, String>, errors::Error> {
         Some(r) => r
         None => text.strip_prefix("postgres://").unwrap_or(text)
     }
-    let mut out: Map<String, String> = Map::new()
+    let mut out: Map<String, String> = {}
 
     let authority_path, query = match rest.split_once("?") {
         Some((head, q)) => (head, q)
@@ -457,40 +456,30 @@ fn split_uri_hosts(authority: String) -> Result<(String, String), errors::Error>
 // Decodes `%XX` escapes; a malformed escape is left as written, which is
 // what libpq does.
 pub fn percent_decode(text: String) -> String {
-    let n = text.byte_len()
+    let raw = text.bytes()
+    let n = raw.len()
     let mut bytes: Vec<u8> = #[]
     let mut i = 0
     while i < n {
-        if text.byte_at(i) == 37 && i + 2 < n {
-            let hi = hex_value(text.byte_at(i + 1))
-            let lo = hex_value(text.byte_at(i + 2))
-            if hi >= 0 && lo >= 0 {
-                bytes.push(((hi << 4) | lo) as u8)
+        if raw[i] == 37 && i + 2 < n {
+            if let Some(hi) = buf::hex_digit(raw[i + 1]) && let Some(lo) = buf::hex_digit(raw[i + 2]) {
+                bytes.push((hi << 4) | lo)
                 i += 3
                 continue
             }
         }
-        bytes.push(text.byte_at(i) as u8)
+        bytes.push(raw[i])
         i += 1
     }
     buf::utf8_lossy(bytes)
 }
 
-fn hex_value(c: i64) -> i64 {
-    match c {
-        48..=57 => c - 48
-        97..=102 => c - 87
-        65..=70 => c - 55
-        _ => -1
-    }
-}
-
-fn is_space(c: i64) -> bool {
+fn is_space(c: u8) -> bool {
     c == 32 || c == 9 || c == 10 || c == 13
 }
 
 fn take_param(kv: &mut Map<String, String>, key: String) -> Option<String> {
-    Map::pop(kv, key)
+    kv.pop(key)
 }
 
 // A parameter, or the `PG*` variable that stands in for it; `None` when

@@ -5,10 +5,7 @@
 // server knows the stored verifier: the client checks the server's signature
 // before treating the session as authenticated.
 
-use std::{encoding, errors}
-use std::crypto::{hmac, insecure, kdf, rand, sha256}
-
-use crate::buf
+use {std::{encoding, errors}, std::crypto::{hmac, insecure, kdf, rand, sha256}, crate::buf}
 
 // PostgreSQL's md5 challenge response: `md5` followed by the hex of
 // md5(hex(md5(password + user)) + salt).
@@ -260,7 +257,7 @@ fn normalize(password: String) -> String {
 
 // XOR of two equal-length byte strings.
 fn xor(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
-    a.iter().zip(b.iter()).map(|(x, y)| ((x as i64) ^ (y as i64)) as u8).collect()
+    a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect()
 }
 
 // Compares two byte strings without an early exit, so the time taken does

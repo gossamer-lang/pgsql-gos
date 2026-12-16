@@ -24,28 +24,30 @@
 //
 // The whole surface is reached through this module.
 //
-//     use "github.com/gossamer-lang/pgsql-gos" as pgsql
+//     use std::errors
+//     use pgsql_gos as pgsql
 //
 //     fn main() -> Result<(), errors::Error> {
-//         let mut db = pgsql::connect(&"host=/var/run/postgresql dbname=app")?
+//         let mut db = pgsql::connect("host=/var/run/postgresql dbname=app")?
 //         defer db.close()
 //
 //         let _ = db.execute(
-//             &"INSERT INTO people (name, age) VALUES ($1, $2)",
-//             &#[pgsql::text("Ada"), pgsql::int(36)],
+//             "INSERT INTO people (name, age) VALUES ($1, $2)"
+//             #[pgsql::text("Ada"), pgsql::int(36)]
 //         )?
-//         for row in db.query(&"SELECT name, age FROM people", &#[])? {
-//             println!("{} is {}", row.text_of("name")?, row.i64_of("age")?)
+//         for row in db.query("SELECT name, age FROM people", #[])? {
+//             println("{} is {}", row.text_of("name")?, row.i64_of("age")?)
 //         }
 //         Ok(())
 //     }
+//
+// It is also a `std::database::sql` driver: `pgsql::driver::register()`, then
+// `sql::open("postgres", url)`.
 
-use std::errors
-
-use crate::{client, config, conn, dberror, oid, pool, rowmap, temporal, value}
+use {std::errors, crate::{client, config, conn, dberror, oid, pool, rowmap, temporal, value}}
 
 // The driver's version.
-pub const VERSION: String = "0.1.0"
+pub const VERSION: String = "0.2.0"
 
 // The protocol version the driver speaks.
 pub const PROTOCOL_VERSION: String = "3.0"
@@ -304,7 +306,7 @@ pub fn type_name(type_oid: i64) -> String {
 
 #[cfg(test)]
 mod lib_tests {
-    use std::{errors, testing}
+    use std::{errors, fs, testing}
 
     #[test]
     fn parameter_constructors_build_the_matching_values() {
@@ -349,5 +351,13 @@ mod lib_tests {
     fn type_names_come_from_the_oid_catalogue() {
         let _ = testing::check_eq(super::type_name(oid::INT4), "int4", "int4")
         let _ = testing::check_eq(super::type_name(oid::TEXT_ARRAY), "text[]", "text[]")
+    }
+
+    #[test]
+    fn version_matches_the_project_manifest() -> Result<(), errors::Error> {
+        let manifest = fs::read_to_string("project.toml")?
+        let line = manifest.lines().find(|l| l.starts_with("version")).unwrap_or("")
+        let _ = testing::check_eq(line, f"version = \"{super::VERSION}\"", "VERSION is the manifest's version")
+        Ok(())
     }
 }
