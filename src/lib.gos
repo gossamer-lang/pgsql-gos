@@ -47,7 +47,7 @@
 use {std::errors, crate::{client, config, conn, dberror, oid, pool, rowmap, temporal, value}}
 
 // The driver's version.
-pub const VERSION: String = "0.2.1"
+pub const VERSION: String = "0.2.0"
 
 // The protocol version the driver speaks.
 pub const PROTOCOL_VERSION: String = "3.0"

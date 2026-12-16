@@ -35,7 +35,7 @@ fn main() -> Result<(), errors::Error> {
 ```toml
 # project.toml
 [dependencies]
-"github.com/gossamer-lang/pgsql-gos" = { git = "https://github.com/gossamer-lang/pgsql-gos", tag = "v0.2.1" }
+"github.com/gossamer-lang/pgsql-gos" = { git = "https://github.com/gossamer-lang/pgsql-gos", tag = "v0.2.0" }
 ```
 
 Everything is available through the imported module. The submodules

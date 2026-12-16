@@ -1,9 +1,5 @@
 # Changelog
 
-## 0.2.1
-
-- `foreign_key_violation(e)` and `DbError::is_foreign_key_violation` recognise a delete that an `ON DELETE RESTRICT` reference refuses. PostgreSQL 18 and later report it as `23001` instead of `23503`.
-
 ## 0.2.0
 
 - Requires Gossamer 0.93.0.
@@ -11,6 +7,7 @@
 - `driver::Pipelined { sessions }` runs many goroutines over a few sessions per server, sending their statements together in one write per round trip. A transaction, a copy, or a listener gets a session to itself. `pipeline::share` and `PgConn::run_batch` are available for building on directly.
 - Queries allocate less. Rows are decoded straight from the receive buffer, integers and booleans without copying, and integer parameters are sent in binary. An integer outside its parameter type's range is sent as text, so the server reports it as out of range.
 - A binary `oid`, `xid`, `cid`, or `regproc` value of 2^31 or more now reads as the correct unsigned number instead of a negative one.
+- `foreign_key_violation(e)` and `DbError::is_foreign_key_violation` recognise a delete that an `ON DELETE RESTRICT` reference refuses, which PostgreSQL 18 and later report as `23001` instead of `23503`.
 - `Value::as_int` returns `None` for a float that is NaN, infinite, or outside the `i64` range, instead of panicking.
 - `bytea` in escape format rejects an octal escape above `\377` instead of panicking.
 - An error about an unexpected protocol message shows the message's letter, or its hex code when the letter is not printable.
