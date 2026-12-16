@@ -47,7 +47,7 @@
 use {std::errors, crate::{client, config, conn, dberror, oid, pool, rowmap, temporal, value}}
 
 // The driver's version.
-pub const VERSION: String = "0.2.0"
+pub const VERSION: String = "0.2.1"
 
 // The protocol version the driver speaks.
 pub const PROTOCOL_VERSION: String = "3.0"
@@ -280,9 +280,12 @@ pub fn unique_violation(e: errors::Error) -> bool {
     sqlstate_of(e) == "23505"
 }
 
-// True when the error reports a foreign-key violation.
+// True when the error reports a foreign-key violation: a write naming a row
+// that is not there, or a delete of a row a reference keeps (23001 from
+// PostgreSQL 18 on, for a RESTRICT reference).
 pub fn foreign_key_violation(e: errors::Error) -> bool {
-    sqlstate_of(e) == "23503"
+    let code = sqlstate_of(e)
+    code == "23503" || code == "23001"
 }
 
 // True when the error reports a not-null violation.

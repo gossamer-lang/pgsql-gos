@@ -2106,6 +2106,17 @@ fn a_constraint_violation_is_classified_steps() -> Result<(), errors::Error> {
         Ok(_) => { let _ = testing::check(false, "a NULL in a NOT NULL column must fail") }
         Err(e) => { let _ = testing::check(pgsql::not_null_violation(e), format("not null: {}", e)) }
     }
+    db.batch_execute(
+        "CREATE TABLE t_constraints_kept (id int4 PRIMARY KEY, parent int4 NOT NULL REFERENCES t_constraints(id) ON DELETE RESTRICT)"
+    )?
+    let _ = db.execute("INSERT INTO t_constraints_kept (id, parent) VALUES (1, 1)", #[])?
+    match db.execute("DELETE FROM t_constraints WHERE id = 1", #[]) {
+        Ok(_) => { let _ = testing::check(false, "deleting a row a RESTRICT reference keeps must fail") }
+        Err(e) => {
+            let _ = testing::check(pgsql::foreign_key_violation(e), format("restricted delete: {}", e))
+        }
+    }
+    db.batch_execute("DROP TABLE t_constraints_kept")?
     db.batch_execute("DROP TABLE t_constraints")?
     Ok(())
 }

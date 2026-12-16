@@ -83,9 +83,11 @@ impl DbError {
         self.code == "23505"
     }
 
-    // True when the error reports a foreign-key violation.
+    // True when the error reports a foreign-key violation: a write naming a
+    // row that is not there, or a delete of a row a reference keeps (23001
+    // from PostgreSQL 18 on, for a RESTRICT reference).
     pub fn is_foreign_key_violation(&self) -> bool {
-        self.code == "23503"
+        self.code == "23503" || self.code == "23001"
     }
 
     // True when the error reports a not-null violation.
@@ -285,6 +287,7 @@ mod dberror_tests {
             // code, unique, foreign key, not null, retryable
             ("23505", true, false, false, false)
             ("23503", false, true, false, false)
+            ("23001", false, true, false, false)
             ("23502", false, false, true, false)
             ("40001", false, false, false, true)
             ("40P01", false, false, false, true)

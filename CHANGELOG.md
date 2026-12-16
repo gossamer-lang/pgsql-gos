@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- `foreign_key_violation(e)` and `DbError::is_foreign_key_violation` recognise a delete that an `ON DELETE RESTRICT` reference refuses. PostgreSQL 18 and later report it as `23001` instead of `23503`.
+
 ## 0.2.0
 
 - Requires Gossamer 0.93.0.
